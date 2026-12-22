@@ -50,3 +50,14 @@ The enclosure design is part of o3Chords and is licensed under
 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/), like
 the rest of the project: free to print and modify for non-commercial use, with
 credit, and modified designs shared under the same licence.
+
+## Studio prototype
+
+[Studio](studio/) adds an M7 panel encoder beside the OLED, two M6 button
+openings, a revised joystick aperture and a keypad seat with reinforced
+mounting corners. Use the three matching Studio parts together. This version
+also trims the base posts to the lid slopes and clears the alignment rims.
+
+Run `python3 enclosure/studio.py` with CadQuery 2.7.0 to regenerate all six
+STL and STEP files and check solid validity and pairwise interference.
+See [fit and assembly notes](STUDIO.md) before printing.
