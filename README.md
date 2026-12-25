@@ -112,14 +112,14 @@ Pin map, from [`src/config/pins.h`](src/config/pins.h):
 > **Separate parts** work as well: a 128×64 I²C OLED, an encoder with push
 > switch and two buttons, wired to the same pins.
 
-A printable enclosure (CadQuery source and STL exports) is in
-[`enclosure/`](enclosure/): a base with a USB-C opening, a left lid for the
-joystick and OLED, and a right lid for the keypad. The left lid was drawn for a
-bare 0.96" OLED and [does not fit the module yet](enclosure/README.md#oled-mount).
+A printable case for these parts (CadQuery source, STL and STEP) is in
+[`enclosure/`](enclosure/): a base with a USB-C opening, a control panel for the
+screen module and the joystick, and a panel for the keypad. It has not been
+printed yet, so [print the fit test first](enclosure/README.md).
 
-| Exploded view | Lids, top view |
+| Exploded view | Control panel |
 |:---:|:---:|
-| ![Enclosure, exploded view](docs/images/enclosure_exploded.png) | ![Enclosure lids](docs/images/enclosure_lids.png) |
+| ![Case, exploded view](docs/images/enclosure_exploded.png) | ![Control panel](docs/images/enclosure_controls.png) |
 
 ---
 
@@ -213,7 +213,7 @@ test/
 ├── golden/           reference framebuffers
 └── tools/            simulated instrument, screen_dump, contact_sheet, golden_to_png
 components/           vendored TinyUSB and esp_tinyusb
-enclosure/            CadQuery model and STL exports
+enclosure/            CadQuery model, STL and STEP exports
 ```
 
 ---
