@@ -1,6 +1,8 @@
 #include "app/input_joystick.h"
 #include "app/config_codec.h"
 #include "app/harmony_transform.h"
+#include "app/joy_live.h"
+#include "app/morph.h"
 #include "app/modulation_recipe.h"
 #include "app/voice_recipe.h"
 #include "app/settings_bridge.h"
@@ -19,9 +21,11 @@
 #include <cstring>
 #include <vector>
 
-// The joystick runs on a 4-family model: NOTES fires its own notes, CHORD
-// transforms the sounding chord via ChordModifier, CONT streams a continuous
-// position, PARAM edits a live Settings/engine parameter per axis. Behavior
+// The joystick runs on a family model: NOTES fires its own notes, CHORD
+// transforms the chord via ChordModifier, CONT streams a continuous position,
+// PARAM edits a live Settings/engine parameter per axis and SOLO steers the
+// improviser. The presets that act on what is already sounding (Harp, Morph,
+// Pulse, Solo) live in joy_live.cpp. Behavior
 // is resolved from Config::active_preset (-> family) and Config::joy_families
 // (that family's parameters), not from a per-recipe function table.
 namespace app {
@@ -47,8 +51,6 @@ static bool joy_current_step(InputContext& ctx,
   if (ctx.nav.active_degree >= 1 &&
       static_cast<size_t>(ctx.nav.active_degree) <= steps.size()) {
     idx = static_cast<size_t>(ctx.nav.active_degree - 1);
-  } else if (ctx.js.browse_index < steps.size()) {
-    idx = ctx.js.browse_index;
   }
   return joy_get_step(ctx, idx, out_step, out_idx);
 }
@@ -121,24 +123,44 @@ static void apply_joy_transform(const Settings& s, int16_t& x, int16_t& y) {
   }
 }
 
-// Stick deflection as 0..1 of full scale (js.raw_x/raw_y are normalised by
-// process_joystick()).
-static float joy_deflection(const InputContext& ctx) {
+namespace live {
+
+void stick_position(const InputContext& ctx, float& x, float& y) {
+  int16_t ix = ctx.js.raw_x, iy = ctx.js.raw_y;
+  apply_joy_transform(ctx.app_state.settings(), ix, iy);
+  x = std::clamp(ix / static_cast<float>(modulation::kAxisFullScale), -1.0f, 1.0f);
+  y = std::clamp(-iy / static_cast<float>(modulation::kAxisFullScale), -1.0f, 1.0f);  // raw Y grows downward
+}
+
+// js.raw_x/raw_y are normalised by process_joystick().
+float stick_deflection(const InputContext& ctx) {
   const float x = ctx.js.raw_x, y = ctx.js.raw_y;
   return std::min(1.0f, std::sqrt(x * x + y * y) / static_cast<float>(modulation::kAxisFullScale));
 }
 
-// Compute velocity (20-127) from analog joystick distance to center.
-static uint8_t velocity_from_distance(const InputContext& ctx, uint8_t curve = 0) {
-  float norm = joy_deflection(ctx);
+// From a push that takes over half a second end to end to a flick of 40 ms.
+// Logarithmic: twice as fast is the same step louder anywhere on the scale.
+float strike_strength(float speed) {
+  constexpr float kSoft = 0.8f, kHard = 13.0f;
+  return std::clamp(std::log(std::max(speed, kSoft) / kSoft) / std::log(kHard / kSoft), 0.0f, 1.0f);
+}
+
+// 20-127 from the distance to the centre, scaled by the Vel setting (100 =
+// as is). A note strikes the moment the stick passes the engage point, so its
+// distance is nearly the same however hard the push was: the speed of the
+// movement is what sets them apart.
+uint8_t strike_velocity(const InputContext& ctx, uint8_t curve) {
+  float norm = stick_deflection(ctx);
+  if (ctx.js.stick_speed >= 0)
+    norm = std::clamp(norm + 0.7f * (strike_strength(ctx.js.stick_speed) - 0.5f), 0.0f, 1.0f);
   // Apply curve: 0=linear, 1=exp (more dynamic range), 2=log (more even)
   if (curve == 1) norm = norm * norm;
   else if (curve == 2) norm = std::sqrt(norm);
-  uint8_t vel = static_cast<uint8_t>(20 + norm * 107);
-  if (vel < 1) vel = 1;
-  if (vel > 127) vel = 127;
-  return vel;
+  const float vel = std::floor(20 + norm * 107) * ctx.app_state.settings().solo_velocity / 100.0f;
+  return static_cast<uint8_t>(std::clamp(vel, 1.0f, 127.0f));
 }
+
+}  // namespace live
 
 // Harmony interval offsets in semitones — the fixed stack (octave, fifth,
 // third, sixth, and their inversions) that gives NoteSource::kIntervals its
@@ -219,7 +241,10 @@ static std::array<uint8_t, 8> pentatonic_notes(InputContext& ctx, int base_octav
   const auto& s = ctx.app_state.settings();
   // Octave 4 is middle C's octave (MIDI 60), as in progression_step_root_midi().
   int root = engine::key_offset_from_str(s.key) + (base_octave + 1) * 12;
-  const bool minor = std::strstr(s.scale, "Minor") != nullptr;
+  const int8_t* steps = nullptr;
+  size_t nsteps = 0;
+  engine::scale_steps_for_name(live::melody_scale(ctx), &steps, &nsteps);
+  const bool minor = std::find(steps, steps + nsteps, 3) != steps + nsteps;
   const int8_t* intervals = minor ? kPentaMinor : kPentaMajor;
 
   size_t out = 0;
@@ -235,7 +260,7 @@ static std::array<uint8_t, 8> pentatonic_notes(InputContext& ctx, int base_octav
 
 // -- NOTES family -------------------------------------------------------------
 
-static uint8_t notes_channel_for(const InputContext& ctx, NoteChannel ch) {
+uint8_t live::notes_channel_for(const InputContext& ctx, NoteChannel ch) {
   const auto& s = ctx.app_state.settings();
   return ch == NoteChannel::kChord ? s.midi_channel : s.midi_channel_joy;
 }
@@ -254,15 +279,14 @@ static std::array<uint8_t, 8> scale_walk_notes(InputContext& ctx, int base_octav
   const int root = engine::key_offset_from_str(s.key) + (base_octave + 1) * 12;
   const int8_t* steps = nullptr;
   size_t nsteps = 0;
-  engine::scale_steps_for_name(s.scale, &steps, &nsteps);
-  for (size_t i = 0; i < 7; ++i)
-    notes[i] = engine::clamp_midi_note(root + (steps && nsteps ? steps[i % nsteps] : 0));
-  notes[7] = engine::clamp_midi_note(root + 12);
+  engine::scale_steps_for_name(live::melody_scale(ctx), &steps, &nsteps);
+  for (size_t i = 0; i < notes.size(); ++i)
+    notes[i] = engine::clamp_midi_note(root + steps[i % nsteps] + 12 * static_cast<int>(i / nsteps));
   return notes;
 }
 
 // The 8 candidate notes for a NOTES source, at the given absolute octave.
-static std::array<uint8_t, 8> notes_for_source(InputContext& ctx, NoteSource src, int base_octave) {
+std::array<uint8_t, 8> live::notes_for_source(InputContext& ctx, NoteSource src, int base_octave) {
   switch (src) {
     case NoteSource::kChordTones:
       return chord_tone_clock(ctx, base_octave);
@@ -282,6 +306,9 @@ static std::array<uint8_t, 8> notes_for_source(InputContext& ctx, NoteSource src
       return keymap_root_notes(ctx, base_octave);
   }
 }
+
+using live::notes_channel_for;
+using live::notes_for_source;
 
 // The full diatonic chord at progression step `step_idx`, for Voices=chord.
 static std::vector<uint8_t> notes_chord_at_step(InputContext& ctx, size_t step_idx, int base_octave) {
@@ -367,17 +394,26 @@ static void notes_latch_toggle(InputContext& ctx, const NotesParams& p, uint8_t 
   ctx.nav.dirty = true;
 }
 
-static void handle_notes(InputContext& ctx, const NotesParams& p, int8_t dir, bool dc,
+// `prev` is the direction this same source showed before `dir`.
+static void handle_notes(InputContext& ctx, const NotesParams& p, int8_t dir, int8_t prev, bool dc,
                         drivers::JoystickAnalog* joystick) {
+  if (p.gesture == NoteGesture::kSweep) {
+    if (joystick) live::harp_sweep(ctx, p);
+    else if (dc) live::harp_key(ctx, p, dir);
+    return;
+  }
   const int base_octave = 4 + p.octave + ctx.js.note_octave;
   const auto velocity_for = [&]() -> uint8_t {
     return (p.velocity_mode == NoteVelocityMode::kByDistance && joystick)
-        ? velocity_from_distance(ctx, p.velocity_curve)
+        ? live::strike_velocity(ctx, p.velocity_curve)
         : ctx.app_state.settings().solo_velocity;
   };
 
   if (p.gesture == NoteGesture::kClock) {
     if (!dc || dir < 0) return;
+    // A thumb rolling into the next sector plays its note, but must not latch
+    // a second one: latches toggle once per push.
+    if (p.sustain == NoteSustain::kLatch && joystick && prev >= 0) return;
     const uint8_t d = static_cast<uint8_t>(dir);
     const uint8_t ni = kClockMap[d];
     std::vector<uint8_t> notes;
@@ -386,10 +422,13 @@ static void handle_notes(InputContext& ctx, const NotesParams& p, int8_t dir, bo
       const int chord_octave = 3 + p.octave + ctx.js.note_octave;
       if (p.source == NoteSource::kDegrees || p.source == NoteSource::kScale) {
         const auto& steps = ctx.engine.progression().steps();
+        // The eighth place is the first chord again, an octave higher.
         const size_t step_idx = (!steps.empty() && ni < steps.size()) ? ni : 0;
         ctx.js.browse_index = static_cast<uint8_t>(step_idx);
-        ctx.nav.active_degree = static_cast<int>(step_idx + 1);
-        notes = notes_chord_at_step(ctx, step_idx, chord_octave);
+        // While a chord key is down the degree is that key's: its release
+        // looks for it, and would leave the chord on.
+        if (!ctx.nav.holding) ctx.nav.active_degree = static_cast<int>(step_idx + 1);
+        notes = notes_chord_at_step(ctx, step_idx, chord_octave + (ni == 7 ? 1 : 0));
       } else {
         // ChordTones/Intervals/Pentatonic have no progression-quality table
         // to build a chord from, so stack every other note of the source's
@@ -418,12 +457,18 @@ static void handle_notes(InputContext& ctx, const NotesParams& p, int8_t dir, bo
 
   // Gesture=walk: up/down step through the source, left/right adjusts velocity.
   if (!dc || dir < 0) return;
+  // One push is one step, even if the thumb wanders to a diagonal on the way,
+  // and left/right only counts as such from the centre.
+  if (joystick && prev >= 0 &&
+      (joystick_vertical_step(dir) == joystick_vertical_step(prev) || joystick_vertical_step(dir) == 0)) return;
   const int vstep = joystick_vertical_step(dir);
   const int hstep = joystick_lr_step(dir);
   if (vstep != 0) {
     auto arr = notes_for_source(ctx, p.source, base_octave);
-    const int next = static_cast<int>(ctx.js.walk_index) + vstep;
-    ctx.js.walk_index = static_cast<uint8_t>(wrap_index(next, 8));
+    // The first push sounds the note the screen shows; from then on it steps.
+    if (ctx.js.walk_started)
+      ctx.js.walk_index = static_cast<uint8_t>(wrap_index(static_cast<int>(ctx.js.walk_index) + vstep, 8));
+    ctx.js.walk_started = true;
     const uint8_t note = arr[ctx.js.walk_index];
     if (p.sustain == NoteSustain::kLatch) {
       notes_latch_toggle(ctx, p, ctx.js.walk_index, {note});
@@ -444,95 +489,18 @@ static void handle_notes(InputContext& ctx, const NotesParams& p, int8_t dir, bo
 
 // -- CHORD family -------------------------------------------------------------
 
-// Rebuild discover mode's tension-sorted quality slots for the active degree.
-// Uses consonance scoring and hamming distance for richer ranking than
-// simple tension count alone. Feeds ChordParams::order == kRanking.
+// Sorts the palette for the chord under the player's hand, calmest first.
+// Feeds ChordParams::order == kRanking.
 void discover_rebuild_slots(InputContext& ctx) {
-  const auto& s = ctx.app_state.settings();
-  const auto& cfg = ctx.app_state.config();
-  const auto& map = kQualityMaps[std::min<uint8_t>(cfg.joy_families.chord.palette, kQualityMapCount - 1)];
-  engine::ProgressionStep current_step{};
-  const bool has_step = joy_current_step(ctx, &current_step, nullptr);
-  const uint8_t degree = has_step ? current_step.scale_degree : 1;
-
-  // Build the current chord's MIDI notes for distance comparison.
-  auto current_notes = engine::progression_step_chord_notes(s, ctx.engine, current_step);
-
-  // Compute tension + consonance + hamming distance for each quality.
-  struct Entry {
-    const char* q;
-    uint8_t tension;
-    uint8_t consonance;    // 0-100, higher = more consonant
-    uint8_t hamming;       // 0-12, pitch-class distance from current chord
-    uint8_t orig;
-  };
+  const auto& map = kQualityMaps[std::min<uint8_t>(ctx.app_state.config().joy_families.chord.palette, kQualityMapCount - 1)];
+  const auto& steps = ctx.engine.progression().steps();
+  struct Entry { const char* quality; uint8_t tension; };
   Entry entries[8];
-  for (uint8_t i = 0; i < 8; ++i) {
-    entries[i].q = map.qualities[i];
-    entries[i].tension = engine::chord_tension(s, ctx.engine, degree, map.qualities[i]);
-    entries[i].orig = i;
-
-    // Build candidate chord to compute analysis metrics.
-    engine::ProgressionStep cand_step = current_step;
-    cand_step.scale_degree = degree;
-    cand_step.chord_quality = map.qualities[i];
-    cand_step.velocity = 100;
-    auto cand_notes = engine::progression_step_chord_notes(s, ctx.engine, cand_step);
-
-    entries[i].consonance = cand_notes.empty() ? 50
-        : engine::consonance_score(cand_notes.data(), cand_notes.size());
-    entries[i].hamming = (current_notes.empty() || cand_notes.empty()) ? 0
-        : engine::hamming_distance_pc(current_notes.data(), current_notes.size(),
-                                      cand_notes.data(), cand_notes.size());
-  }
-
-  // Sort by composite score: consonance descending (most consonant first),
-  // then tension ascending, then hamming ascending, stable by original index.
-  for (int i = 0; i < 7; ++i)
-    for (int j = i + 1; j < 8; ++j) {
-      bool swap = false;
-      if (entries[j].consonance > entries[i].consonance) swap = true;
-      else if (entries[j].consonance == entries[i].consonance) {
-        if (entries[j].tension < entries[i].tension) swap = true;
-        else if (entries[j].tension == entries[i].tension) {
-          if (entries[j].hamming < entries[i].hamming) swap = true;
-          else if (entries[j].hamming == entries[i].hamming &&
-                   entries[j].orig < entries[i].orig) swap = true;
-        }
-      }
-      if (swap) std::swap(entries[i], entries[j]);
-    }
-
-  // Fill all 8 slots: kDiscoverMap ranks every direction, so there is no
-  // 8th "least consonant duplicate" to skip and no suggestion slot to make
-  // room for.
-  for (uint8_t i = 0; i < 8; ++i) {
-    ctx.js.discover_slots[i] = entries[i].q;
-    ctx.js.discover_tension[i] = entries[i].tension;
-    ctx.js.discover_consonance[i] = entries[i].consonance;
-  }
-
-  // Modal interchange hint: if current chord has tension >= 1, find which
-  // mode would make it diatonic and set the hint for OLED display.
-  ctx.js.modal_hint = nullptr;
-  if (has_step) {
-    const auto& step = current_step;
-    uint8_t t = engine::chord_tension(s, ctx.engine, degree, step.chord_quality);
-    if (t >= 1) {
-      // Get chord pitch classes.
-      auto notes = engine::progression_step_chord_notes(s, ctx.engine, step);
-      uint8_t pcs[16];
-      size_t npc = 0;
-      for (size_t n = 0; n < notes.size() && npc < 16; ++n) {
-        pcs[npc++] = notes[n] % 12;
-      }
-      engine::ModalMatch match;
-      if (engine::find_modal_interchange(s, pcs, npc, &match, 1) > 0 &&
-          match.foreign_tones == 0) {
-        ctx.js.modal_hint = match.mode_name;
-      }
-    }
-  }
+  for (uint8_t i = 0; i < 8; ++i)
+    entries[i] = {map.qualities[i], steps.empty() ? i : harmony::quality_tension(
+        ctx.app_state.settings(), ctx.engine, steps[live::current_step(ctx)], map.qualities[i], live::harmony_scale(ctx))};
+  std::stable_sort(entries, entries + 8, [](const Entry& a, const Entry& b) { return a.tension < b.tension; });
+  for (uint8_t i = 0; i < 8; ++i) ctx.js.discover_slots[i] = entries[i].quality;
 }
 
 // Direction (0=E..7=SE) -> quality name candidate: qualities from the
@@ -553,9 +521,8 @@ static ChordCandidate chord_candidate_for_direction(InputContext& ctx, const Cho
 }
 
 // Which behavior a direction produces is fixed by preset identity, not by a
-// per-preset field: Voicings changes voicing, Colors/Discover change quality.
-// Direction changes only arm the modifier; the next numbered-key chord
-// applies it.
+// per-preset field: Voicings changes the voicing, of a held chord too;
+// Colors/Discover arm a quality for the next numbered-key chord.
 static void handle_chord(InputContext& ctx, PresetId preset, const ChordParams& p, int8_t dir, bool dc) {
   if (!dc || dir < 0) return;  // center release is handled by release_on_center()
   const uint8_t d = static_cast<uint8_t>(dir);
@@ -569,6 +536,7 @@ static void handle_chord(InputContext& ctx, PresetId preset, const ChordParams& 
     auto next = ctx.app_state.config();
     next.voicing_spread = ctx.js.voicing_selection;
     commit_config(ctx, next);
+    ctx.engine.morph_held();  // a chord being held takes the new shape at once
   } else {
     auto cand = chord_candidate_for_direction(ctx, p, d);
     auto& modifier = ctx.engine.modifier();
@@ -589,8 +557,17 @@ static void handle_chord(InputContext& ctx, PresetId preset, const ChordParams& 
 // Change-only: nothing is sent while the quantised value stays the same.
 static void cont_send_axis(InputContext& ctx, ContTarget target, int16_t value, uint8_t cc,
                            int16_t deadzone, modulation::Curve curve, int16_t& last, uint8_t ch) {
-  const int16_t sent = modulation::axis_to_cc(value, deadzone, curve);
-  if (sent == last) return;
+  // Pressure has no middle: the centre is "not pressing". A CC is centred, and
+  // stays unsent until the stick first moves, so that choosing the preset does
+  // not by itself pull the synth's expression to half.
+  const bool pressure = target == ContTarget::kAftertouch;
+  if (pressure) value = std::max<int16_t>(value, 0);
+  int16_t sent = modulation::axis_to_cc(value, deadzone, curve);
+  if (pressure) {
+    const int16_t zero = modulation::axis_to_cc(0, deadzone, curve);
+    sent = static_cast<int16_t>((sent - zero) * 127 / (127 - zero));
+  }
+  if (sent == last || (last < 0 && modulation::apply_deadzone(value, deadzone) == 0)) return;
   if (target == ContTarget::kAftertouch) ctx.router.channel_pressure(ch, static_cast<uint8_t>(sent));
   else ctx.router.control_change(ch, cc, static_cast<uint8_t>(sent));
   last = sent;
@@ -630,18 +607,29 @@ static void handle_cont(InputContext& ctx, const ContParams& p) {
   }
 
   const int bend_range = std::max(1, ctx.engine.bend_range());
-  int16_t bend = has_bend ? modulation::axis_to_bend(bend_axis, dz) : 0;
+  int16_t bend = has_bend ? modulation::axis_to_bend(bend_axis, dz, curve) : 0;
   float snap = 0.0f;
   if (has_bend && p.bend_snap == ContBendSnap::kChordTones) {
     auto intervals = current_chord_intervals(ctx);
+    const float wanted = static_cast<float>(bend) * bend_range / 8192.0f;
     bend = engine::quantize_bend_to_chord(bend, intervals, bend_range, &snap);
+    // Halfway between two chord tones, stay on the one that is sounding until
+    // the other is clearly nearer, or the pitch would flutter between them.
+    const float held = ctx.js.bend_snap_semitones;
+    if (snap != held && std::fabs(wanted - held) - std::fabs(wanted - snap) < 0.4f) {
+      float again = 0.0f;
+      const auto held_bend = static_cast<int16_t>(std::clamp<long>(
+          std::lround(held * 8192.0f / bend_range), -8192, 8191));
+      const int16_t kept = engine::quantize_bend_to_chord(held_bend, intervals, bend_range, &again);
+      if (again == held && bend_axis != 0) { bend = kept; snap = held; }
+    }
   } else if (has_bend && p.bend_snap == ContBendSnap::kChromatic) {
     const float per_semitone = 8192.0f / static_cast<float>(bend_range);
     snap = std::round(static_cast<float>(bend) / per_semitone);
     bend = static_cast<int16_t>(std::clamp<long>(std::lround(snap * per_semitone), -8192, 8191));
   }
 
-  const int16_t vibrato = has_vibrato ? modulation::apply_deadzone(vibrato_axis, dz) : 0;
+  const int16_t vibrato = has_vibrato ? modulation::apply_curve(modulation::apply_deadzone(vibrato_axis, dz), curve) : 0;
   if (vibrato != 0) {
     // Depth follows deflection up to +/-50 cents whatever the bend range is;
     // the rate is tied to the clock, not to how often this loop happens to run.
@@ -861,7 +849,7 @@ static void handle_param(InputContext& ctx, const ParamParams& p, int8_t dir, bo
   int32_t delta = meta.step;
   if (axis.amount == AxisAmount::kByDistance) {
     // A keypad-as-joy press is inherently a full-distance gesture.
-    const float dist = joystick ? joy_deflection(ctx) : 1.0f;
+    const float dist = joystick ? live::stick_deflection(ctx) : 1.0f;
     delta = std::max<int32_t>(meta.step, static_cast<int32_t>(std::lround((meta.max - meta.min) * dist)));
   }
 
@@ -920,11 +908,21 @@ static JoyFamily active_family(const contract::Config& cfg) {
   return kPresets[static_cast<size_t>(cfg.active_preset)].family;
 }
 
-static void dispatch_family_gesture(InputContext& ctx, int8_t dir, bool dc,
+static bool is_live(PresetId id) {
+  return id == PresetId::kMorph || id == PresetId::kPulse || id == PresetId::kSolo;
+}
+
+// `prev` and `dir` are the last and the new direction of one source.
+static void dispatch_family_gesture(InputContext& ctx, int8_t dir, int8_t prev,
                                     drivers::JoystickAnalog* joystick) {
   const auto& cfg = ctx.app_state.config();
+  const bool dc = dir != prev;
+  if (is_live(cfg.active_preset)) {
+    if (dc) live::direction_changed(ctx, dir, prev);
+    return;  // live::service() does the rest, once the direction is stored
+  }
   switch (active_family(cfg)) {
-    case JoyFamily::kNotes: handle_notes(ctx, cfg.joy_families.notes, dir, dc, joystick); break;
+    case JoyFamily::kNotes: handle_notes(ctx, cfg.joy_families.notes, dir, prev, dc, joystick); break;
     case JoyFamily::kChord: handle_chord(ctx, cfg.active_preset, cfg.joy_families.chord, dir, dc); break;
     case JoyFamily::kCont:
       // Position-driven: only the analog stick has a position to read.
@@ -945,7 +943,8 @@ static void release_on_center(InputContext& ctx) {
     case JoyFamily::kNotes:
       if (cfg.joy_families.notes.sustain == NoteSustain::kMomentary) joy_notes_off(ctx);
       break;
-    // CHORD: center release does not undo a quality/voicing change.
+    // CHORD: center release does not undo a quality/voicing change. Morph,
+    // Pulse and Solo end in live::service().
     default:
       break;
   }
@@ -958,6 +957,13 @@ JoystickPreview joystick_preview(const InputContext& input) {
   JoystickPreview out;
   const auto& cfg = ctx.app_state.config();
   auto put = [](char* dst, size_t n, const char* v) { std::snprintf(dst, n, "%s", v ? v : "--"); };
+  out.active_dir = ctx.js.physical_dir >= 0 ? ctx.js.physical_dir : ctx.js.keypad_dir;
+  out.latched = ctx.js.drone_active_mask != 0;
+  if (is_live(cfg.active_preset) || (active_family(cfg) == JoyFamily::kNotes &&
+                                     cfg.joy_families.notes.gesture == NoteGesture::kSweep)) {
+    live::preview(ctx, out);
+    return out;
+  }
 
   switch (active_family(cfg)) {
     case JoyFamily::kNotes: {
@@ -965,8 +971,12 @@ JoystickPreview joystick_preview(const InputContext& input) {
       out.available = true;
       const int base_octave = 4 + p.octave + ctx.js.note_octave;
       if (p.gesture == NoteGesture::kClock) {
-        auto notes = (p.voices == NoteVoices::kChord) ? keymap_root_notes(ctx, base_octave)
-                                                        : notes_for_source(ctx, p.source, base_octave);
+        // The notes handle_notes() starts from: chords sound an octave below
+        // single notes.
+        const bool chords = p.voices == NoteVoices::kChord;
+        auto notes = chords && (p.source == NoteSource::kDegrees || p.source == NoteSource::kScale)
+            ? keymap_root_notes(ctx, base_octave - 1)
+            : notes_for_source(ctx, p.source, base_octave - (chords ? 1 : 0));
         put(out.x_name, sizeof(out.x_name), "Note"); put(out.y_name, sizeof(out.y_name), "Note");
         const int dir = ctx.js.physical_dir >= 0 ? ctx.js.physical_dir : ctx.js.keypad_dir;
         if (dir >= 0 && dir < 8) engine::midi_note_label(notes[kClockMap[dir]], out.current, sizeof(out.current));
@@ -1061,12 +1071,32 @@ JoystickPreview joystick_preview(const InputContext& input) {
 
 // -- Main entry points ------------------------------------------------------------
 
+// Speed of the stick since the previous pass. Unknown on the first pass, and
+// after a pause too long for the difference to mean anything.
+static void track_motion(InputContext& ctx) {
+  auto& js = ctx.js;
+  constexpr uint32_t kMaxPassMs = 150;
+  const uint32_t elapsed = ctx.t - js.motion_ms;
+  const float dx = js.raw_x - js.motion_x, dy = js.raw_y - js.motion_y;
+  const float before = std::hypot(static_cast<float>(js.motion_x), static_cast<float>(js.motion_y));
+  const float now = std::hypot(static_cast<float>(js.raw_x), static_cast<float>(js.raw_y));
+  const bool known = js.motion_valid && elapsed > 0 && elapsed <= kMaxPassMs;
+  js.stick_speed = known ? std::hypot(dx, dy) / elapsed : -1.0f;
+  js.stick_outward = known ? (now - before) / elapsed : 0.0f;
+  js.motion_x = js.raw_x;
+  js.motion_y = js.raw_y;
+  js.motion_ms = ctx.t;
+  js.motion_elapsed = known ? static_cast<uint16_t>(elapsed) : 0;
+  js.motion_valid = true;
+}
+
 void process_joystick(InputContext& ctx, drivers::JoystickAnalog& joystick,
                       const drivers::JoystickAnalogConfig& /*joy_cfg*/) {
   // There is no physical joystick button on this hardware, so no switch is
   // read here.
   int8_t dir = joystick.read_direction();
   joystick.get_xy_normalized(ctx.js.raw_x, ctx.js.raw_y);
+  track_motion(ctx);
 
   // Apply joystick rotation setting (0-3 = 0/90/180/270 degrees CW)
   if (dir >= 0) {
@@ -1084,7 +1114,7 @@ void process_joystick(InputContext& ctx, drivers::JoystickAnalog& joystick,
   if (dc) ctx.nav.dirty = true;
 
   if (ctx.js.recipe_neutral_required) {
-    if (dir < 0 && dc) ctx.js.recipe_neutral_required = false;
+    if (dir < 0 && ctx.js.keypad_dir < 0) ctx.js.recipe_neutral_required = false;
     ctx.js.physical_dir = dir;
     ctx.js.last_dir = dir;
     return;
@@ -1100,10 +1130,11 @@ void process_joystick(InputContext& ctx, drivers::JoystickAnalog& joystick,
     release_on_center(ctx);
   }
 
-  dispatch_family_gesture(ctx, dir, dc, &joystick);
+  dispatch_family_gesture(ctx, dir, ctx.js.physical_dir, &joystick);
 
   ctx.js.physical_dir = dir;
   ctx.js.last_dir = dir;
+  live::service(ctx);
 }
 
 void dispatch_keypad_joy_direction(InputContext& ctx, int8_t dir) {
@@ -1112,7 +1143,7 @@ void dispatch_keypad_joy_direction(InputContext& ctx, int8_t dir) {
   if (dc) ctx.nav.dirty = true;
 
   if (ctx.js.recipe_neutral_required) {
-    if (dir < 0 && dc) ctx.js.recipe_neutral_required = false;
+    if (dir < 0 && ctx.js.physical_dir < 0) ctx.js.recipe_neutral_required = false;
     ctx.js.keypad_dir = dir;
     ctx.js.last_dir = dir;  // telemetry compatibility; keypad_dir is authority
     return;
@@ -1128,16 +1159,25 @@ void dispatch_keypad_joy_direction(InputContext& ctx, int8_t dir) {
     release_on_center(ctx);
   }
 
-  dispatch_family_gesture(ctx, dir, dc, nullptr);
+  dispatch_family_gesture(ctx, dir, ctx.js.keypad_dir, nullptr);
 
   ctx.js.keypad_dir = dir;
   ctx.js.last_dir = dir;  // telemetry compatibility; keypad_dir is authority
+  live::service(ctx);
   ctx.nav.dirty = true;
 }
 
-void service_joystick_ticks(InputContext& /*ctx*/, uint16_t /*clock_ticks*/) {
-  // No joystick producer is clock-driven: the MIDI clock drives the
-  // arpeggiator directly. Kept as the main loop's hook for one.
+void joystick_before_chord(InputContext& ctx, size_t step_index) { live::before_chord(ctx, step_index); }
+
+void service_joystick_ticks(InputContext& ctx, uint16_t /*clock_ticks*/) {
+  // The engine counts the ticks itself. What concerns the joystick is the
+  // transport stopping: a rhythm left latched would start again by itself when
+  // the internal clock takes over.
+  // Whoever plugs in halfway through a song never saw its Start, only ticks.
+  const auto clock = ctx.engine.midi_clock().snapshot();
+  const bool running = clock.running || (clock.locked && !clock.stopped);
+  if (ctx.js.clock_running && !running) live::clock_stopped(ctx);
+  ctx.js.clock_running = running;
 }
 
 }  // namespace app

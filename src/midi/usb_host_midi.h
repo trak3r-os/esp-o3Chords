@@ -1,6 +1,8 @@
 #pragma once
 
-#include "midi/router.h"
+#include "midi/midi_thru.h"
+#include "midi/recovering_sink.h"
+#include <atomic>
 #include <stdint.h>
 
 namespace engine { class MidiClock; }
@@ -20,7 +22,7 @@ struct UsbHostCtx;
 // Received clock bytes (0xF8-0xFC) are fed to MidiClock.
 // Received notes/CC/bend are forwarded to the Router.
 // send_*() methods forward MIDI out to the connected USB device.
-class UsbHostMidi : public TransportSink {
+class UsbHostMidi : public RecoveringSink {
  public:
   explicit UsbHostMidi(Router& router);
   ~UsbHostMidi();
@@ -31,32 +33,30 @@ class UsbHostMidi : public TransportSink {
 
   void set_midi_clock(engine::MidiClock* c) { midi_clock_ = c; }
   engine::MidiClock* midi_clock() const { return midi_clock_; }
-  Router& router_ref() { return router_; }
+  MidiThru& thru() { return thru_; }
 
   bool is_enabled()   const { return enabled_; }
   bool is_connected() const { return connected_; }
   bool is_available() const override { return enabled_ && connected_; }
 
-  void send_note_on(uint8_t ch, uint8_t note, uint8_t vel)      override;
-  void send_note_off(uint8_t ch, uint8_t note, uint8_t vel)     override;
-  void send_pitch_bend(uint8_t ch, int16_t value)               override;
-  void send_control_change(uint8_t ch, uint8_t cc, uint8_t val) override;
-  void send_channel_pressure(uint8_t ch, uint8_t val) override;
-
   // Called from USB task callbacks — do not call from application code.
   void on_device_ready();
   void on_device_gone();
+  void on_output_lost() { note_link_lost(); }
 
  private:
-  void send_usb_midi(uint8_t cin, uint8_t status, uint8_t d1, uint8_t d2);
+  bool link_ready() const override { return enabled_ && connected_ && takes_midi_; }
+  bool write_message(const uint8_t* message, size_t size) override;
 
   static void host_lib_task(void* arg);
   static void client_task(void* arg);
 
   Router&            router_;
+  MidiThru           thru_;
   engine::MidiClock* midi_clock_  = nullptr;
   bool               enabled_     = false;
-  volatile bool      connected_   = false;
+  std::atomic<bool>  connected_{false};
+  std::atomic<bool>  takes_midi_{false};  // the device has an input for us
   bool               initialized_ = false;
   UsbHostCtx*        ctx_         = nullptr;
 };

@@ -1,5 +1,5 @@
-// Tests: the JoyFamily/preset data model: eight selectable presets in three
-// families (NOTES, CHORD, CONT). Harmony folded into Drone; Arp/Feel/Dynamics
+// Tests: the JoyFamily/preset data model: twelve selectable presets in four
+// families (NOTES, SOLO, CHORD, CONT). Harmony folded into Drone; Arp/Feel/Dynamics
 // and the PARAM-family Flip preset are no longer offered.
 #include "../framework.h"
 #include "app/contracts/contracts.h"
@@ -7,31 +7,33 @@
 
 using namespace app;
 
-static void test_eight_presets_in_family_order() {
-  size_t n = static_cast<size_t>(PresetId::kCount);
-  ASSERT_EQ(n, (size_t)8);
-
-  static constexpr JoyFamily kExpectedFamily[8] = {
-      JoyFamily::kNotes, JoyFamily::kNotes, JoyFamily::kNotes,
-      JoyFamily::kChord, JoyFamily::kChord, JoyFamily::kChord,
-      JoyFamily::kCont, JoyFamily::kCont,
+// The order is the keypad's: four presets per row, keys 1 2 3 A / 4 5 6 B /
+// 7 8 9 C.
+static void test_twelve_presets_in_keypad_order() {
+  struct Expected { const char* name; JoyFamily family; };
+  static constexpr Expected kExpected[] = {
+      {"Lead", JoyFamily::kNotes},  {"Solo", JoyFamily::kSolo},   {"Harp", JoyFamily::kNotes},   {"Bass", JoyFamily::kNotes},
+      {"Morph", JoyFamily::kChord}, {"Pulse", JoyFamily::kChord}, {"Colors", JoyFamily::kChord}, {"Discover", JoyFamily::kChord},
+      {"Voicings", JoyFamily::kChord}, {"Drone", JoyFamily::kNotes}, {"Bend", JoyFamily::kCont}, {"Macro", JoyFamily::kCont},
   };
+  const size_t n = static_cast<size_t>(PresetId::kCount);
+  ASSERT_EQ(n, sizeof(kExpected) / sizeof(kExpected[0]));
   for (size_t i = 0; i < n; ++i) {
-    ASSERT_TRUE(kPresets[i].family == kExpectedFamily[i]);
-    ASSERT_TRUE(kPresets[i].name != nullptr);
-    ASSERT_TRUE(static_cast<size_t>(kPresets[i].id) == i);
+    ASSERT_STREQ(kPresets[i].name, kExpected[i].name);
+    ASSERT_TRUE(kPresets[i].family == kExpected[i].family);
+    ASSERT_EQ(static_cast<size_t>(kPresets[i].id), i);
+    ASSERT_EQ(preset_for_key(static_cast<uint8_t>(i)), kPresets[i].id);
+    ASSERT_TRUE(std::strlen(kPresets[i].hint) > 0 && std::strlen(kPresets[i].hint) <= 21);
   }
+  // The bottom row (* 0 # D) has other jobs in the 0-layer.
+  for (uint8_t key = 12; key < 16; ++key) ASSERT_EQ(preset_for_key(key), PresetId::kCount);
 }
 
-static void test_preset_names_match_the_factory_list() {
-  static constexpr const char* kExpectedName[8] = {
-      "Lead", "Bass", "Drone",
-      "Colors", "Discover", "Voicings",
-      "Bend", "Macro",
-  };
-  for (size_t i = 0; i < 8; ++i) {
-    ASSERT_STREQ(kPresets[i].name, kExpectedName[i]);
-  }
+static void test_harp_sweeps_chord_tones() {
+  const auto s = preset_defaults(PresetId::kHarp);
+  ASSERT_TRUE(s.notes.source == NoteSource::kChordTones);
+  ASSERT_TRUE(s.notes.gesture == NoteGesture::kSweep);
+  ASSERT_TRUE(s.notes.channel == NoteChannel::kLead);
 }
 
 // No selectable preset belongs to PARAM any more: Flip was its only member.
@@ -145,6 +147,10 @@ static void test_joystick_push_param_covers_every_preset() {
   ASSERT_TRUE(joystick_push_param(PresetId::kDrone, out)); ASSERT_TRUE(out == contract::ParamId::NotesSource);
   ASSERT_TRUE(joystick_push_param(PresetId::kColors, out)); ASSERT_TRUE(out == contract::ParamId::ChordPalette);
   ASSERT_TRUE(joystick_push_param(PresetId::kDiscover, out)); ASSERT_TRUE(out == contract::ParamId::ChordPalette);
+  ASSERT_TRUE(joystick_push_param(PresetId::kHarp, out)); ASSERT_TRUE(out == contract::ParamId::NotesSource);
+  ASSERT_TRUE(joystick_push_param(PresetId::kSolo, out)); ASSERT_TRUE(out == contract::ParamId::SoloStyle);
+  ASSERT_TRUE(joystick_push_param(PresetId::kMorph, out)); ASSERT_TRUE(out == contract::ParamId::ChordLatch);
+  ASSERT_TRUE(joystick_push_param(PresetId::kPulse, out)); ASSERT_TRUE(out == contract::ParamId::ChordLatch);
   ASSERT_FALSE(joystick_push_param(PresetId::kVoicings, out));
   ASSERT_FALSE(joystick_push_param(PresetId::kBend, out));
   ASSERT_FALSE(joystick_push_param(PresetId::kMacro, out));
@@ -153,9 +159,9 @@ static void test_joystick_push_param_covers_every_preset() {
 
 int main() {
   TEST_SUITE("JoyFamily — data model");
-  RUN_TEST(test_eight_presets_in_family_order);
+  RUN_TEST(test_twelve_presets_in_keypad_order);
+  RUN_TEST(test_harp_sweeps_chord_tones);
   RUN_TEST(test_no_preset_belongs_to_the_param_family);
-  RUN_TEST(test_preset_names_match_the_factory_list);
   RUN_TEST(test_lead_preset_matches_melody_sub_a);
   RUN_TEST(test_bass_preset_matches_bassclock);
   RUN_TEST(test_drone_preset_matches_drone);

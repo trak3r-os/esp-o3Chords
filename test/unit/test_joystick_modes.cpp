@@ -478,6 +478,7 @@ static void test_pentatonic_walk_index_wraps_at_8() {
     Ctx c;
     c.set_notes(pentatonic_params());
     c.js.walk_index = 7;
+    c.js.walk_started = true;
     c.joy(2);  // vstep=+1 → wrap_index(8, 8) = 0
     ASSERT_EQ(c.js.walk_index, 0);
 }

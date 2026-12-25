@@ -20,8 +20,8 @@ static void test_single_draw_text_is_found() {
 }
 
 static void test_multiple_draw_text_calls_on_one_page_all_survive() {
-  // The exact shape of joystick_register_line(): four independent tokens
-  // spread across one page. The old stub kept only the last one drawn.
+  // Four independent tokens spread across one page. The old stub kept only
+  // the last one drawn.
   drivers::OledSsd13xx oled;
   oled.begin({});
   oled.clear();
@@ -151,6 +151,88 @@ static void test_char_above_new_bound_falls_back_to_question_mark() {
   ASSERT_TRUE(stub::screen_contains("?"));
 }
 
+// --- Pixel-addressed drawing ---
+
+static bool lit(const drivers::OledSsd13xx& oled, int x, int y) {
+  return (oled.framebuffer()[(y >> 3) * 128 + x] >> (y & 7)) & 1;
+}
+
+static int lit_count(const drivers::OledSsd13xx& oled) {
+  int n = 0;
+  for (int y = 0; y < 64; ++y) for (int x = 0; x < 128; ++x) n += lit(oled, x, y);
+  return n;
+}
+
+static void test_every_font_is_found_at_any_row_plain_and_inverted() {
+  using drivers::fb::Font;
+  using drivers::fb::Ink;
+  for (const auto font : {Font::kTiny, Font::kBody, Font::kTitle, Font::kHero}) {
+    drivers::OledSsd13xx oled;
+    oled.begin({});
+    oled.clear();
+    oled.text(5, 3, "Am7", font);
+    oled.rect(0, 30, 128, 30);
+    oled.text(9, 33, "G13", font, Ink::kOff);
+    ASSERT_TRUE(oled.flush());
+    ASSERT_TRUE(stub::screen_contains("Am7"));
+    ASSERT_TRUE(stub::screen_contains("G13"));
+    ASSERT_FALSE(stub::screen_contains("Dm"));
+  }
+}
+
+// Text and boxes may start or end outside the panel; nothing wraps around.
+static void test_drawing_clips_at_every_edge() {
+  using drivers::fb::Font;
+  drivers::OledSsd13xx oled;
+  oled.begin({});
+  oled.clear();
+  oled.text(-300, 10, "GONE", Font::kHero);
+  oled.text(128, 10, "GONE", Font::kHero);
+  oled.text(10, -30, "GONE", Font::kHero);
+  oled.text(10, 64, "GONE", Font::kHero);
+  oled.rect(-20, -20, 20, 20);
+  oled.rect(128, 64, 20, 20);
+  oled.line(-9, -1, -1, -9);
+  ASSERT_EQ(lit_count(oled), 0);
+  oled.rect(-5, -5, 7, 7);    // leaves the 2x2 corner
+  oled.rect(126, 62, 40, 40);  // and the opposite one
+  ASSERT_EQ(lit_count(oled), 8);
+  ASSERT_TRUE(lit(oled, 0, 0) && lit(oled, 1, 1) && lit(oled, 126, 62) && lit(oled, 127, 63));
+}
+
+static void test_inverting_twice_restores_the_screen() {
+  using drivers::fb::Ink;
+  drivers::OledSsd13xx oled;
+  oled.begin({});
+  oled.clear();
+  oled.text(3, 5, "Harmonic Minor");
+  const int before = lit_count(oled);
+  oled.rect(0, 3, 70, 11, Ink::kInvert);
+  ASSERT_TRUE(lit_count(oled) != before);
+  oled.rect(0, 3, 70, 11, Ink::kInvert);
+  ASSERT_EQ(lit_count(oled), before);
+}
+
+// The enlarged fonts keep the proportions of the 5x7 one and smooth its steps:
+// the curve of an O starts off the pixel grid of the small one.
+static void test_enlarged_glyphs_scale_and_smooth() {
+  using drivers::fb::Font;
+  ASSERT_EQ(drivers::fb::text_width("Cmaj7", Font::kTitle), 2 * drivers::fb::text_width("Cmaj7"));
+  ASSERT_EQ(drivers::fb::text_width("Cmaj7", Font::kHero), 3 * drivers::fb::text_width("Cmaj7"));
+  for (const auto font : {Font::kTitle, Font::kHero}) {
+    drivers::OledSsd13xx oled;
+    oled.begin({});
+    oled.clear();
+    oled.text(0, 0, "O", font);
+    const int scale = font == Font::kTitle ? 2 : 3;
+    const int bottom = drivers::fb::font_height(font) - 1;
+    ASSERT_FALSE(lit(oled, 0, 0) || lit(oled, 0, bottom));  // the corner stays empty,
+    ASSERT_TRUE(lit(oled, scale - 1, scale - 1));           // its inner pixel fills the step
+    ASSERT_TRUE(lit(oled, 2 * scale, 0));
+    ASSERT_FALSE(lit(oled, 2 * scale, 3 * scale));   // hollow
+  }
+}
+
 int main() {
   TEST_SUITE("OLED test stub — real pixels");
   RUN_TEST(test_single_draw_text_is_found);
@@ -164,6 +246,10 @@ int main() {
   RUN_TEST(test_glyph_arrow_sw_pixels);
   RUN_TEST(test_diagonal_glyphs_are_point_symmetric_pairs);
   RUN_TEST(test_char_above_new_bound_falls_back_to_question_mark);
+  RUN_TEST(test_every_font_is_found_at_any_row_plain_and_inverted);
+  RUN_TEST(test_drawing_clips_at_every_edge);
+  RUN_TEST(test_inverting_twice_restores_the_screen);
+  RUN_TEST(test_enlarged_glyphs_scale_and_smooth);
   test_print_result();
   return g_fail ? 1 : 0;
 }

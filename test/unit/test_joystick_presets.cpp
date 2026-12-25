@@ -137,12 +137,11 @@ struct PresetContext {
   }
 };
 
-// The eight selectable factory presets (Harmony folded into Drone; Arp, Feel,
-// Dynamics and Flip are gone, and with them every PARAM-family preset).
-static constexpr std::array<app::PresetId, 8> kAllPresets = {
-    app::PresetId::kLead, app::PresetId::kBass, app::PresetId::kDrone,
-    app::PresetId::kColors, app::PresetId::kDiscover, app::PresetId::kVoicings,
-    app::PresetId::kBend, app::PresetId::kMacro};
+// Every selectable factory preset, in Recipe order.
+static constexpr std::array<app::PresetId, 12> kAllPresets = {
+    app::PresetId::kLead, app::PresetId::kSolo, app::PresetId::kHarp, app::PresetId::kBass,
+    app::PresetId::kMorph, app::PresetId::kPulse, app::PresetId::kColors, app::PresetId::kDiscover,
+    app::PresetId::kVoicings, app::PresetId::kDrone, app::PresetId::kBend, app::PresetId::kMacro};
 
 static void every_preset_is_selectable_from_config() {
   PresetContext c;
@@ -154,7 +153,7 @@ static void every_preset_is_selectable_from_config() {
     ASSERT_TRUE(app::kPresets[static_cast<size_t>(preset)].family != app::JoyFamily::kParam);
   }
   // The Recipe slot wraps from the last preset straight back to the first:
-  // there is no ninth (Flip) stop.
+  // there is no thirteenth (Flip) stop.
   c.select(app::PresetId::kMacro);
   app::prod::encoder_turn(c.input, c.ui, 1);
   ASSERT_EQ(c.state.config().active_preset, app::PresetId::kLead);

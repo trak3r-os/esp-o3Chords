@@ -64,18 +64,23 @@ struct KeypadJoyContext {
   }
 };
 
+// The keys are a compass round 5: the top row points up, all eight directions
+// are there. Directions count anticlockwise from 0 = right.
 static void test_numpad_1_to_9_maps_and_releases() {
   KeypadJoyContext c; c.configure_keypad_joy(true);
-  const uint8_t keys[] = {0, 1, 2, 4, 5, 6, 8};
-  const int8_t dirs[] = {5, 6, 7, 4, -1, 0, 3};
-  for (size_t i = 0; i < 7; ++i) {
+  const uint8_t keys[] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+  const int8_t dirs[] = {3, 2, 1, 4, -1, 0, 5, 6, 7};
+  for (size_t i = 0; i < 9; ++i) {
     c.event(keys[i], true); ASSERT_EQ(c.js.last_dir, dirs[i]);
     c.event(keys[i], false); ASSERT_EQ(c.js.last_dir, -1);
   }
+  // A key that points somewhere does nothing else.
+  ASSERT_TRUE(c.engine.modifier().voice_leads());
+  ASSERT_EQ(c.nav.active_degree, -1);
 }
 
-static void test_8_and_9_are_reserved_for_inversion() {
-  KeypadJoyContext c; c.configure_keypad_joy(true);
+static void test_8_and_9_step_the_inversion() {
+  KeypadJoyContext c;
   // Fresh state: voice leading is Smooth and the engine picks the inversion.
   ASSERT_TRUE(c.engine.modifier().voice_leads());
   ASSERT_FALSE(c.engine.modifier().manual_inversion());
@@ -89,7 +94,7 @@ static void test_8_and_9_are_reserved_for_inversion() {
   c.event(9, true);   // 8 goes back.
   ASSERT_EQ(c.engine.modifier().inversion_override(), 0u);
   ASSERT_TRUE(c.engine.modifier().manual_inversion());
-  ASSERT_EQ(c.js.last_dir, -1);  // never a joystick direction, even with keypad-as-joy on
+  ASSERT_EQ(c.js.last_dir, -1);  // a direction only with the keys as stick
 }
 
 // With voice leading on, 8/9 walk AUTO -> ROOT -> 1ST -> 2ND -> AUTO (9
@@ -265,11 +270,11 @@ static void test_inversion_and_octave_do_not_sound_without_a_held_chord() {
 
 static void test_panic_and_navigation_have_priority() {
   KeypadJoyContext c; c.configure_keypad_joy(true); c.js.last_dir = -1;
-  c.event(0, true); ASSERT_EQ(c.js.last_dir, 5);
-  c.event(12, true); ASSERT_EQ(c.js.last_dir, 5); // * is panic, never joystick SW
+  c.event(0, true); ASSERT_EQ(c.js.last_dir, 3);
+  c.event(12, true); ASSERT_EQ(c.js.last_dir, 3); // * is panic, never a direction
   c.event(12, false);
   c.ui.navigation_mode = app::contract::NavigationMode::Select;
-  c.event(0, true); ASSERT_EQ(c.js.last_dir, 5); // navigation consumes digit, no new direction
+  c.event(0, true); ASSERT_EQ(c.js.last_dir, 3); // navigation consumes digit, no new direction
   c.event(0, false); ASSERT_EQ(c.js.last_dir, -1); // release still neutralizes
 }
 
@@ -318,4 +323,4 @@ static void test_keypad_mode_returns_when_disabled() {
   ASSERT_EQ(c.input.nav.active_degree, 1);
 }
 
-int main() { TEST_SUITE("Keypad as joystick"); RUN_TEST(test_numpad_1_to_9_maps_and_releases); RUN_TEST(test_8_and_9_are_reserved_for_inversion); RUN_TEST(test_9_cycles_auto_root_first_second_with_voice_leading_on); RUN_TEST(test_8_cycles_backward_past_auto); RUN_TEST(test_8_and_9_have_no_auto_stop_with_voice_leading_off); RUN_TEST(test_inversion_cycle_wraps_at_the_sounding_chords_note_count); RUN_TEST(test_inversion_code_reports_the_voice_led_inversion); RUN_TEST(test_9_revoices_a_held_chord_immediately); RUN_TEST(test_octave_keys_revoice_a_held_chord_immediately); RUN_TEST(test_inversion_and_octave_do_not_sound_without_a_held_chord); RUN_TEST(test_panic_and_navigation_have_priority); RUN_TEST(test_zero_toggles_joystick_mode_hash_opens_and_closes_menu); RUN_TEST(test_keypad_mode_returns_when_disabled); test_print_result(); return g_fail ? 1 : 0; }
+int main() { TEST_SUITE("Keypad as joystick"); RUN_TEST(test_numpad_1_to_9_maps_and_releases); RUN_TEST(test_8_and_9_step_the_inversion); RUN_TEST(test_9_cycles_auto_root_first_second_with_voice_leading_on); RUN_TEST(test_8_cycles_backward_past_auto); RUN_TEST(test_8_and_9_have_no_auto_stop_with_voice_leading_off); RUN_TEST(test_inversion_cycle_wraps_at_the_sounding_chords_note_count); RUN_TEST(test_inversion_code_reports_the_voice_led_inversion); RUN_TEST(test_9_revoices_a_held_chord_immediately); RUN_TEST(test_octave_keys_revoice_a_held_chord_immediately); RUN_TEST(test_inversion_and_octave_do_not_sound_without_a_held_chord); RUN_TEST(test_panic_and_navigation_have_priority); RUN_TEST(test_zero_toggles_joystick_mode_hash_opens_and_closes_menu); RUN_TEST(test_keypad_mode_returns_when_disabled); test_print_result(); return g_fail ? 1 : 0; }

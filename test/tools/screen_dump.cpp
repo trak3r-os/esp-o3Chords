@@ -1,55 +1,25 @@
 // Renders the production OLED screens through the real renderer and prints
 // them to the terminal, two pixel rows per text line (half-block glyphs).
-// A development aid, not a test: `./screen_dump` lists the screens,
-// `./screen_dump all` or `./screen_dump <name>...` prints them; add `--calls`
-// to list the draw calls behind each screen instead of its pixels.
+// A development aid, not a test: `./screen_dump` lists the screens of
+// screens.h, `./screen_dump all` or `./screen_dump <name>...` prints them; add
+// `--calls` to list the draw calls behind each screen instead of its pixels,
+// or `--raw` for one character per pixel (contact_sheet.py reads that).
+// `./screen_dump --film <name> <n>` prints n frames, as many ms apart as the
+// device draws them: the picture `name` starts from, then what follows.
+// `./screen_dump --cost` tells how long each moving screen keeps the bus busy.
 // `./screen_dump --voicing` prints how chords connect per voice-leading mode.
-#include "app/config_codec.h"
-#include "app/input_joystick.h"
-#include "app/production_ui.h"
-#include "app/progression_modes.h"
-#include "app/settings_bridge.h"
 #include "golden.h"
-#include "joy_stub.h"
-#include "ui/production_render.h"
+#include "screens.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <functional>
 #include <string>
 #include <vector>
 
 namespace {
-using P = app::contract::ParamId;
-using Nav = app::contract::NavigationMode;
-
-struct Rig {
-  app::AppState state; engine::Engine engine; midi::Router router;
-  midi::BleMidi ble{router}; midi::UsbDeviceMidi usb{router}; app::JoystickState js;
-  app::UiNavState nav; std::vector<engine::ProgressionStep> steps;
-  app::InputContext input{state, engine, router, ble, usb, js, nav, steps, 0};
-  app::prod::UiState ui; drivers::OledSsd13xx oled;
-
-  Rig() {
-    state.sanitize(); engine.begin(); engine.set_router(&router);
-    app::apply_settings(state, engine, ble, usb); app::prod::begin(ui, input);
-    app::apply_progression_mode(engine, app::ProgressionMode::kMajor, state.settings());
-  }
-  void key(uint8_t index, bool down = true) { app::prod::process_keypad_events(input, ui, {{index, down}}); }
-  void tap(uint8_t index) { key(index, true); key(index, false); }
-  void turn(int8_t d) { app::prod::encoder_turn(input, ui, d); }
-  void click() { app::prod::encoder_click(input, ui); }
-  void set(P id, int8_t delta) {
-    const auto mode = ui.navigation_mode; const auto sel = ui.selected_parameter;
-    ui.navigation_mode = Nav::Edit; ui.selected_parameter = id; turn(delta);
-    ui.navigation_mode = mode; ui.selected_parameter = sel;
-  }
-  void preset(app::PresetId id) {
-    while (state.config().active_preset != id) set(P::JoystickRecipe, 1);
-    ui.joystick_mode = true;
-  }
-};
+using screens::P;
+using screens::Rig;
 
 void print(drivers::OledSsd13xx& oled) {
   const uint8_t* b = oled.framebuffer();
@@ -68,57 +38,19 @@ void print(drivers::OledSsd13xx& oled) {
   std::fputs(out.c_str(), stdout);
 }
 
-struct Screen { const char* name; std::function<void(Rig&)> setup; };
+enum class View { kBlocks, kCalls, kRaw };
 
-const Screen kScreens[] = {
-    {"boot", nullptr},
-    {"play_idle", [](Rig&) {}},
-    {"play_held", [](Rig& r) { r.key(0); }},
-    {"play_shot", [](Rig& r) { r.set(P::PlayTrigger, -1); r.tap(4); }},
-    {"play_jazz", [](Rig& r) { r.set(P::Scale, 11); r.key(8); }},
-    {"play_cursor_key", [](Rig& r) { for (int i = 0; i < 6; ++i) r.click(); r.key(1); }},
-    {"select_chord", [](Rig& r) { r.tap(14); r.turn(3); }},
-    {"select_joystick", [](Rig& r) { r.tap(13); r.tap(14); r.turn(2); }},
-    {"select_system", [](Rig& r) { app::prod::button_system(r.input, r.ui); r.turn(4); }},
-    {"select_system_end", [](Rig& r) { app::prod::button_system(r.input, r.ui); r.turn(40); }},
-    {"edit_velocity", [](Rig& r) { r.tap(14); r.click(); r.turn(5); }},
-    {"edit_scale", [](Rig& r) { r.tap(14); r.turn(3); r.click(); r.turn(8); }},
-    {"edit_key", [](Rig& r) { r.key(4); r.tap(14); r.turn(2); r.click(); r.turn(2); }},
-    {"edit_system", [](Rig& r) { app::prod::button_system(r.input, r.ui); r.turn(2); r.click(); }},
-    {"confirm_reset", [](Rig& r) { app::prod::button_system(r.input, r.ui); r.turn(40); r.turn(-4); r.click(); }},
-    {"info_0", [](Rig& r) { r.ui.info_open = true; }},
-    {"info_1", [](Rig& r) { r.ui.info_open = true; r.ui.info_page = 1; }},
-    {"calibration", [](Rig& r) { r.ui.calibration_open = true; }},
-    {"joy_lead", [](Rig& r) { r.preset(app::PresetId::kLead); r.key(0); }},
-    {"joy_bass", [](Rig& r) { r.preset(app::PresetId::kBass); r.js.physical_dir = 2; }},
-    {"joy_drone", [](Rig& r) { r.preset(app::PresetId::kDrone); }},
-    {"joy_colors", [](Rig& r) { r.preset(app::PresetId::kColors); r.key(0); r.js.physical_dir = 1; }},
-    {"joy_discover", [](Rig& r) { r.preset(app::PresetId::kDiscover); r.key(0); }},
-    {"joy_colors_armed", [](Rig& r) {
-       r.preset(app::PresetId::kColors); r.key(0);
-       app::dispatch_keypad_joy_direction(r.input, 1); app::dispatch_keypad_joy_direction(r.input, -1); }},
-    {"play_armed", [](Rig& r) {
-       r.preset(app::PresetId::kColors);
-       app::dispatch_keypad_joy_direction(r.input, 1); app::dispatch_keypad_joy_direction(r.input, -1);
-       r.ui.joystick_mode = false; r.key(1); }},
-    {"joy_voicings", [](Rig& r) { r.preset(app::PresetId::kVoicings); r.js.physical_dir = 4; }},
-    {"joy_bend", [](Rig& r) { r.preset(app::PresetId::kBend); r.js.raw_x = 300; r.js.raw_y = -120; }},
-    {"joy_macro", [](Rig& r) { r.preset(app::PresetId::kMacro); r.js.raw_x = -200; r.js.raw_y = 350; }},
-};
-
-// --calls prints the primitives each screen issued instead of its pixels:
-// one line per call, text trimmed of the padding pair() adds.
-void show(const Screen& s, bool calls) {
+// --calls prints the primitives each screen issued instead of its pixels.
+void show(const screens::Screen& s, View view) {
   std::printf("== %s\n", s.name);
   Rig r;
   std::vector<std::string> log;
-  if (s.setup) s.setup(r);
-  stub::oled_trace = calls ? &log : nullptr;
-  if (s.setup) ui::render_production_screen(r.oled, {r.input, r.ui});
-  else ui::render_boot_screen(r.oled);
+  stub::oled_trace = view == View::kCalls ? &log : nullptr;
+  screens::render(s, r);
   stub::oled_trace = nullptr;
-  if (!calls) { print(r.oled); return; }
-  for (const auto& line : log) std::printf("  %s\n", line.c_str());
+  if (view == View::kBlocks) print(r.oled);
+  else if (view == View::kRaw) std::fputs(golden::dump_screen(r.oled).c_str(), stdout);
+  else for (const auto& line : log) std::printf("  %s\n", line.c_str());
 }
 }  // namespace
 
@@ -168,16 +100,66 @@ void voicing_report() {
   }
 }
 
-int main(int argc, char** argv) {
-  if (argc >= 2 && !std::strcmp(argv[1], "--voicing")) { voicing_report(); return 0; }
-  if (argc < 2) {
-    for (const auto& s : kScreens) std::printf("%s\n", s.name);
+// The next picture, as long after the last one as the display needs.
+void advance(const screens::Screen& s, Rig& r, int frame, uint32_t ms) {
+  const uint32_t due = r.input.t + ms;
+  if (s.move) s.move(r, frame);
+  if (static_cast<int32_t>(due - r.input.t) > 0) r.run(due - r.input.t);
+  r.draw();
+}
+
+int film(const char* name, int frames) {
+  for (const auto& s : screens::all()) {
+    if (std::strcmp(s.name, name) || !s.play) continue;
+    Rig r;
+    screens::render(s, r);
+    for (int i = 0; i < frames; ++i) {
+      if (i) advance(s, r, i, Rig::kFrameMs);
+      std::printf("== %s+%d\n%s", s.name, i, golden::dump_screen(r.oled).c_str());
+    }
     return 0;
   }
-  bool calls = false;
-  for (int i = 1; i < argc; ++i) calls |= !std::strcmp(argv[i], "--calls");
-  for (const auto& s : kScreens)
+  return 1;
+}
+
+// --cost: ten seconds of each screen that moves, drawn whenever the display is
+// ready for more, as main.cpp does.
+void cost_report() {
+  std::printf("%-20s %8s %8s %8s %6s\n", "screen", "changed", "on bus", "worst", "fps");
+  for (const auto& s : screens::all()) {
+    if (!s.play) continue;
+    Rig r;
+    screens::render(s, r);
+    if (r.ui.navigation_mode != screens::Nav::Play && !r.ui.calibration_open) continue;
+    screens::Panel panel;
+    panel.show(r.oled.framebuffer());
+    size_t changed = 0, wire = 0, worst = 0, frames = 0;
+    const uint32_t start = r.input.t;
+    for (uint32_t ms = Rig::kFrameMs; r.input.t - start < 10000; ++frames) {
+      advance(s, r, static_cast<int>(frames), ms);
+      ms = std::max<uint32_t>(Rig::kFrameMs, static_cast<uint32_t>(panel.show(r.oled.framebuffer())));
+      changed += panel.changed_bytes; wire += panel.wire_bytes; worst = std::max(worst, panel.wire_bytes);
+    }
+    std::printf("%-20s %8zu %8zu %8zu %6.1f\n", s.name, changed / frames, wire / frames, worst,
+                frames * 1000.0 / (r.input.t - start));
+  }
+}
+
+int main(int argc, char** argv) {
+  if (argc >= 2 && !std::strcmp(argv[1], "--cost")) { cost_report(); return 0; }
+  if (argc == 4 && !std::strcmp(argv[1], "--film")) return film(argv[2], std::atoi(argv[3]));
+  if (argc >= 2 && !std::strcmp(argv[1], "--voicing")) { voicing_report(); return 0; }
+  if (argc < 2) {
+    for (const auto& s : screens::all()) std::printf("%s\n", s.name);
+    return 0;
+  }
+  View view = View::kBlocks;
+  for (int i = 1; i < argc; ++i) {
+    if (!std::strcmp(argv[i], "--calls")) view = View::kCalls;
+    if (!std::strcmp(argv[i], "--raw")) view = View::kRaw;
+  }
+  for (const auto& s : screens::all())
     for (int i = 1; i < argc; ++i)
-      if (!std::strcmp(argv[i], "all") || !std::strcmp(argv[i], s.name)) { show(s, calls); break; }
+      if (!std::strcmp(argv[i], "all") || !std::strcmp(argv[i], s.name)) { show(s, view); break; }
   return 0;
 }

@@ -399,6 +399,28 @@ static void test_clock_only_source_drives_ticks_again_after_a_dropout() {
     ASSERT_TRUE(total > 0);
 }
 
+// BLE puts ticks and transport commands in one packet.
+static void test_position_survives_a_stop_that_arrives_with_ticks() {
+    MidiClock clk; clock_init(clk);
+    drive_ticks(clk, 30, kTick120);
+    clk.feed_byte(0xFA, ClockSource::kUsb);
+    drive_ticks(clk, 24, kTick120);
+    ASSERT_EQ(clk.snapshot().position, 23u);
+    // Two more ticks of the song and the Stop.
+    for (int i = 0; i < 2; ++i) { g_test_time_us += kTick120; clk.feed_byte(0xF8, ClockSource::kUsb); }
+    clk.feed_byte(0xFC, ClockSource::kUsb);
+    clk.update(g_test_time_us);
+    ASSERT_EQ(clk.snapshot().position, 25u);
+    drive_ticks(clk, 10, kTick120);  // the clock runs on while stopped
+    ASSERT_EQ(clk.snapshot().position, 25u);
+    // One more of those, the Continue, and the first tick of the song after it.
+    g_test_time_us += kTick120; clk.feed_byte(0xF8, ClockSource::kUsb);
+    clk.feed_byte(0xFB, ClockSource::kUsb);
+    g_test_time_us += kTick120; clk.feed_byte(0xF8, ClockSource::kUsb);
+    clk.update(g_test_time_us);
+    ASSERT_EQ(clk.snapshot().position, 26u);
+}
+
 int main() {
     TEST_SUITE("Basic tick feeding and update");
     RUN_TEST(test_ticks_consumed_for_bpm_baseline);
@@ -442,6 +464,7 @@ int main() {
     RUN_TEST(test_usb_source_sets_active_source);
     RUN_TEST(test_tick_newer_than_the_update_timestamp_is_not_a_timeout);
     RUN_TEST(test_clock_only_source_drives_ticks_again_after_a_dropout);
+    RUN_TEST(test_position_survives_a_stop_that_arrives_with_ticks);
 
     test_print_result();
     return (g_fail > 0) ? 1 : 0;

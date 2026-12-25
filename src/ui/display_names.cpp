@@ -3,6 +3,7 @@
 #include "engine/music_theory.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace ui {
 
@@ -185,6 +186,39 @@ const char* vel_curve_name(uint8_t v) {
 
 const char* voicing_name(uint8_t v) {
   return v <= 7 ? engine::voicing_spread_name(static_cast<engine::VoicingSpread>(v)) : "?";
+}
+
+const char* display_label(app::contract::ParamId id, const char* fallback) {
+  using app::contract::ParamId;
+  switch (id) {
+    case ParamId::JoystickRecipe: return "Preset";
+    case ParamId::LeadChannel: return "Joy channel";
+    case ParamId::Articulation: return "Style";
+    case ParamId::Bpm: return "Tempo";
+    case ParamId::VelocityRandom: return "Vel. random";
+    case ParamId::SoloVelocity: return "Velocity";
+    case ParamId::KeypadAsJoy: return "Keys as stick";
+    case ParamId::JoystickInvertX: return "Stick X";
+    case ParamId::JoystickInvertY: return "Stick Y";
+    case ParamId::UsbRole: return "USB";
+    case ParamId::BleEnabled: return "Bluetooth";
+    default: return fallback;
+  }
+}
+
+const char* display_value(const app::contract::Config& config,
+                          app::contract::ParamId id, const char* formatted) {
+  // The qualities in kQualityMaps, by their full names.
+  static constexpr const char* kPalettes[] = {"Classic", "Sevenths", "Extended", "Sixths", "Colour",
+      "Maj/min", "Bright/dark", "Tension", "Dom/sus", "Jazz", "Soul", "Latin", "Gospel"};
+  static_assert(sizeof(kPalettes) / sizeof(kPalettes[0]) == app::kQualityMapCount, "one name per palette");
+  if (id == app::contract::ParamId::ChordPalette && config.joy_families.chord.palette < app::kQualityMapCount)
+    return kPalettes[config.joy_families.chord.palette];
+  if (id == app::contract::ParamId::KeypadAsJoy) return config.joystick.keypad_as_joy ? "On" : "Off";
+  if (!std::strcmp(formatted, "Up-Down Inclusive")) return "Inclusive";
+  if (!std::strcmp(formatted, "Expression CC")) return "Expression";
+  if (!std::strcmp(formatted, "+0")) return "0";
+  return formatted;
 }
 
 // JoystickPlayMode compatibility label — production screens are driven by

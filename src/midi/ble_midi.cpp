@@ -1,8 +1,11 @@
 #include "midi/ble_midi.h"
 #include "engine/midi_clock.h"
+#include "midi/midi_wire.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_bt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
 #include <cstring>
 
@@ -73,26 +76,11 @@ static int midi_char_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         uint8_t data[256];  // the preferred MTU; larger writes cannot arrive
         if (len <= sizeof(data)) {
           ble_hs_mbuf_to_flat(ctxt->om, data, len, NULL);
-          ESP_LOGD(TAG, "Received MIDI data: %d bytes", len);
-
-          // Pick out system real-time bytes (clock/start/continue/stop).
-          // A BLE MIDI packet is: header, then repeated [timestamp, status,
-          // data...]. Timestamps also have the top bit set and cover the
-          // whole 0x80-0xFF range, so a byte is only a status when it
-          // directly follows a timestamp; five timestamp values in every 128
-          // would otherwise be read as clock or transport messages.
           if (g_ble_midi_instance && g_ble_midi_instance->midi_clock()) {
-            bool after_timestamp = false;
-            for (uint16_t i = 1; i < len; ++i) {
-              const uint8_t b = data[i];
-              if (!(b & 0x80)) { after_timestamp = false; continue; }  // data byte
-              if (!after_timestamp) { after_timestamp = true; continue; }  // timestamp
-              after_timestamp = false;                                     // status
-              if (b >= 0xF8 && b <= 0xFC) {
-                g_ble_midi_instance->midi_clock()->feed_byte(
-                    b, engine::ClockSource::kBle);
-              }
-            }
+            uint8_t realtime[32];
+            const size_t count = midi::ble_realtime(data, len, realtime, sizeof(realtime));
+            for (size_t i = 0; i < count; ++i)
+              g_ble_midi_instance->midi_clock()->feed_byte(realtime[i], engine::ClockSource::kBle);
           }
         }
       }
@@ -165,8 +153,7 @@ int BleMidi::gap_event_callback(struct ble_gap_event* event, void* arg) {
       self->connected_ = false;
       self->subscribed_ = false;
       self->conn_handle_ = 0;
-      self->needs_panic_ = true;
-      self->panic_step_ = 0;  // the next link gets the whole recovery, from channel 1
+      self->note_link_lost();  // the next link starts by silencing what this one left sounding
       // Restart advertising if still enabled
       if (self->enabled_) self->start_advertising();
       break;
@@ -181,8 +168,18 @@ int BleMidi::gap_event_callback(struct ble_gap_event* event, void* arg) {
                event->subscribe.conn_handle, event->subscribe.attr_handle);
       // Only the MIDI characteristic's own subscription counts; a central
       // touching another CCCD (GATT Service Changed) must not flip it.
-      if (event->subscribe.attr_handle == self->midi_char_val_handle_)
-        self->subscribed_ = event->subscribe.cur_notify || event->subscribe.cur_indicate;
+      if (event->subscribe.attr_handle != self->midi_char_val_handle_) break;
+      self->subscribed_ = event->subscribe.cur_notify || event->subscribe.cur_indicate;
+      if (self->subscribed_) {
+        // Left alone, most centrals settle on 30-50 ms between exchanges, which
+        // is heard. BLE MIDI asks for 15 ms or less, and Apple accepts exactly
+        // 15 (12 units of 1.25 ms). The central may still refuse.
+        struct ble_gap_upd_params params = {};
+        params.itvl_min = params.itvl_max = 12;
+        params.supervision_timeout = 400;  // units of 10 ms
+        const int rc = ble_gap_update_params(event->subscribe.conn_handle, &params);
+        if (rc != 0) ESP_LOGW(TAG, "BLE connection interval request failed: %d", rc);
+      }
       break;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
@@ -360,49 +357,25 @@ bool BleMidi::begin() {
   return true;
 }
 
-void BleMidi::send_panic() {
-  // Resume at the first unsent message; restarting at channel 0 can starve
-  // later channels indefinitely when the transport FIFO is small.
-  while (panic_step_ < 48) {
-    const uint8_t ch = panic_step_ / 3;
-    const uint8_t kind = panic_step_ % 3;
-    const uint8_t status = (kind == 2 ? 0xE0 : 0xB0) | ch;
-    const uint8_t data1 = kind == 0 ? 123 : (kind == 1 ? 120 : 0);
-    const uint8_t data2 = kind == 2 ? 64 : 0;
-    const uint8_t packet[] = {status, data1, data2};
-    if (!send_midi_packet(packet, sizeof(packet))) {
-      needs_panic_ = true;
-      return;
-    }
-    ++panic_step_;
-  }
-  panic_step_ = 0;
-}
-
 app::contract::TransportState BleMidi::transport_state() const {
   if (!enabled_) return app::contract::TransportState::Disabled;
-  if (!connected_ || !subscribed_) return app::contract::TransportState::Disconnected;
-  if (needs_panic_ || panic_step_ != 0) return app::contract::TransportState::Recovering;
-  return app::contract::TransportState::Connected;
+  return RecoveringSink::transport_state();
 }
 
-void BleMidi::loop() {
-  if (enabled_ && needs_panic_ && connected_ && subscribed_) {
-    needs_panic_ = false;
-    send_panic();
-    // send_panic() re-arms needs_panic_ when the link pushes back; report
-    // only a recovery that actually went out, not every retry.
-    if (!needs_panic_ && panic_step_ == 0) ESP_LOGI(TAG, "Sent stuck-note recovery after reconnect");
-  }
-}
+void BleMidi::loop() { service_recovery(); }
 
 void BleMidi::enable(bool enabled) {
   // Settings are re-applied on every parameter edit; an unchanged state must
   // not restart advertising (or log) each time the encoder turns.
   if (enabled == enabled_ && (initialized_ || !enabled)) return;
   if (enabled_ && !enabled) {
-    send_panic();  // Send while the transport is still enabled.
-    needs_panic_ = true;  // Also recover on re-enable if delivery was interrupted.
+    silence_peer();
+    // Let the radio deliver that before the link is torn down below.
+    for (int i = 0; i < 12 && link_ready(); ++i) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+      service_recovery();
+    }
+    note_link_lost();
   }
   enabled_ = enabled;
   ESP_LOGI(TAG, "BLE MIDI %s", enabled ? "enabled" : "disabled");
@@ -445,127 +418,28 @@ void BleMidi::set_device_name(const char* name) {
   }
 }
 
-bool BleMidi::send_midi_packet(const uint8_t* data, size_t len) {
-  if (!enabled_ || !connected_ || !initialized_) {
-    last_result_ = app::contract::SendResult::Disconnected;
-    return false;
+bool BleMidi::write_message(const uint8_t* message, size_t size) {
+  // Leave a few buffers for the stack itself.
+  if (os_msys_num_free() < 4) return false;
+
+  // Header and timestamp bytes: 13 bits of milliseconds, top bits set.
+  const uint16_t timestamp_ms = (esp_timer_get_time() / 1000) & 0x1FFF;
+  uint8_t packet[5] = {static_cast<uint8_t>(0x80 | (timestamp_ms >> 7)),
+                       static_cast<uint8_t>(0x80 | (timestamp_ms & 0x7F))};
+  memcpy(packet + 2, message, size);
+
+  struct os_mbuf* om = ble_hs_mbuf_from_flat(packet, 2 + size);
+  if (!om) return false;
+  const int rc = ble_gattc_notify_custom(conn_handle_, midi_char_val_handle_, om);
+  if (rc == 0) return true;
+  // One line a second at most: this can be the timer task, in mid-phrase.
+  static int64_t next_log_us = 0;
+  const int64_t now = esp_timer_get_time();
+  if (now >= next_log_us) {
+    next_log_us = now + 1000000;
+    ESP_LOGW(TAG, "BLE notification not sent: %d", rc);
   }
-
-  // Get current timestamp (13-bit, 0-8191ms, wraps every ~8.2 seconds)
-  uint16_t timestamp_ms = (esp_timer_get_time() / 1000) & 0x1FFF;
-
-  // Build BLE MIDI packet with timestamp header
-  uint8_t ble_packet[32];
-  ble_packet[0] = 0x80 | ((timestamp_ms >> 7) & 0x3F);  // Header: MSB=1, bit6=0, upper 6 bits of timestamp
-  ble_packet[1] = 0x80 | (timestamp_ms & 0x7F);         // Timestamp low: MSB=1, lower 7 bits
-
-  // Copy MIDI data
-  if (len > sizeof(ble_packet) - 2) {
-    len = sizeof(ble_packet) - 2;
-  }
-  memcpy(&ble_packet[2], data, len);
-  size_t total_len = 2 + len;
-
-  // Send notification to connected device
-  // Backpressure: skip if not subscribed or buffers low
-  if (!subscribed_) {
-    last_result_ = app::contract::SendResult::Disconnected;
-    return false;
-  }
-
-  // Recover later if backpressure could have dropped a note release.
-  if (os_msys_num_free() < 4) {
-    needs_panic_ = true;
-    last_result_ = app::contract::SendResult::Backpressure;
-    return false;
-  }
-
-  struct os_mbuf* om = ble_hs_mbuf_from_flat(ble_packet, total_len);
-  if (!om) {
-    needs_panic_ = true;
-    last_result_ = app::contract::SendResult::Backpressure;
-    return false;
-  }
-
-  int rc = ble_gattc_notify_custom(conn_handle_, midi_char_val_handle_, om);
-  if (rc != 0) {
-    needs_panic_ = true;
-    last_result_ = app::contract::SendResult::Backpressure;
-    ESP_LOGW(TAG, "Error sending BLE notification: %d", rc);
-    return false;
-  }
-  last_result_ = app::contract::SendResult::Accepted;
-  return true;
-}
-
-void BleMidi::send_note_on(uint8_t channel, uint8_t note, uint8_t velocity) {
-  if (transport_state() != app::contract::TransportState::Connected) {
-    last_result_ = transport_state() == app::contract::TransportState::Recovering
-                       ? app::contract::SendResult::Backpressure
-                       : app::contract::SendResult::Disconnected;
-    return;
-  }
-
-  uint8_t midi_data[3] = {
-      static_cast<uint8_t>(0x90 | (channel & 0x0F)),
-      static_cast<uint8_t>(note & 0x7F),
-      static_cast<uint8_t>(velocity & 0x7F)};
-
-  send_midi_packet(midi_data, 3);
-}
-
-void BleMidi::send_note_off(uint8_t channel, uint8_t note, uint8_t velocity) {
-  if (!enabled_ || !connected_) {
-    last_result_ = app::contract::SendResult::Disconnected;
-    return;
-  }
-
-  uint8_t midi_data[3] = {
-      static_cast<uint8_t>(0x80 | (channel & 0x0F)),
-      static_cast<uint8_t>(note & 0x7F),
-      static_cast<uint8_t>(velocity & 0x7F)};
-
-  send_midi_packet(midi_data, 3);
-}
-
-void BleMidi::send_pitch_bend(uint8_t channel, int16_t value) {
-  if (!enabled_ || !connected_) {
-    return;
-  }
-
-  // Convert signed value to 14-bit unsigned (0-16383, center=8192)
-  uint16_t bend_value = static_cast<uint16_t>(value + 8192) & 0x3FFF;
-
-  uint8_t midi_data[3] = {
-      static_cast<uint8_t>(0xE0 | (channel & 0x0F)),
-      static_cast<uint8_t>(bend_value & 0x7F),        // LSB
-      static_cast<uint8_t>((bend_value >> 7) & 0x7F)  // MSB
-  };
-
-  send_midi_packet(midi_data, 3);
-}
-
-void BleMidi::send_control_change(uint8_t channel, uint8_t controller, uint8_t value) {
-  if (!enabled_ || !connected_) {
-    return;
-  }
-
-  uint8_t midi_data[3] = {
-      static_cast<uint8_t>(0xB0 | (channel & 0x0F)),
-      controller,
-      value
-  };
-
-  send_midi_packet(midi_data, 3);
-}
-
-void BleMidi::send_channel_pressure(uint8_t channel, uint8_t value) {
-  if (!enabled_ || !connected_) {
-    return;
-  }
-  const uint8_t midi_data[2] = {static_cast<uint8_t>(0xD0 | (channel & 0x0F)),
-                                static_cast<uint8_t>(value & 0x7F)};
-  send_midi_packet(midi_data, 2);
+  return false;
 }
 
 }  // namespace midi

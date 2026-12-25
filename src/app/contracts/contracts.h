@@ -50,6 +50,9 @@ enum class ParamId : uint16_t {
   ParamNwSeTarget, ParamNwSeRole, ParamNwSeHold, ParamNwSeAmount,
   ParamNeSwTarget, ParamNeSwRole, ParamNeSwHold, ParamNeSwAmount,
   ParamRetrigger,
+  SoloStyle, SoloSpeed, SoloOctave, SoloLatch,
+  ChordLatch,
+  StrumRhythm, ArpGate, Accent, VelocityRandom, BendRange, SoloNoteLength,
   Invalid
 };
 
@@ -104,7 +107,7 @@ struct Config {
   bool joystick_flip_h = false;
   bool joystick_flip_v = false;
   JoystickAssignment joystick{};
-  // The joystick family model: all four families' parameters are always
+  // The joystick family model: every family's parameters are always
   // persisted, so switching preset never wipes another family's tuning.
   // `active_preset` implies the active family — there is no separate family
   // selector, since this hardware has no joystick button.
@@ -142,6 +145,9 @@ enum class ParameterFilter : uint8_t { Chord, Joystick, System };
 struct NavigationState { NavigationMode mode = NavigationMode::Play; ParameterFilter filter = ParameterFilter::Chord; ParamId parameter = ParamId::Velocity; };
 enum class ConfirmationAction : uint8_t { None, Panic, Reset, Reboot, Dfu, Info, Calibrate };
 struct Confirmation { ConfirmationAction action = ConfirmationAction::None; bool selected = false; };
+// What the last performance key did ("KEY" / "D major"), shown large for a
+// moment over the screen that is open.
+struct UiToast { bool active = false; char title[24] = {}; char value[24] = {}; };
 struct UiFeedback { bool active = false; ParamId parameter = ParamId::Velocity; int32_t value = 0; uint32_t until = 0; };
 struct UiRow {
   ParamId parameter = ParamId::Invalid;
@@ -158,6 +164,8 @@ struct UiModel {
   TransportStatus usb{}; TransportStatus ble{}; bool restart_required = false;
   bool storage_blocked = false;
   bool performance_active = false;
+  // Nothing has been played for a while: PLAY goes back to showing the keys.
+  bool resting = true;
   bool joystick_mode = false;
   bool info_open = false;
   uint8_t info_page = 0;
@@ -177,6 +185,17 @@ struct UiModel {
   char inversion_code[4] = {};
   char joystick_legend[32] = {};
   char joystick_status[16] = {};
+  UiToast toast{};
+  // The 0-layer: preset map, tap tempo and tempo turn, open while 0 is held.
+  bool preset_layer = false;
+  // MIDI notes sounding now, from every source, ascending.
+  std::array<uint8_t, 16> sounding_notes{};
+  uint8_t sounding_count = 0;
+  // Tempo in force (external when locked) and where the clock is in the bar.
+  uint16_t tempo = 120;
+  bool clock_external = false;
+  uint8_t beat = 0;       // 0-3
+  uint8_t beat_tick = 0;  // 0-23
   std::array<UiRow, 24> rows{};
   uint8_t row_count = 0;
 };

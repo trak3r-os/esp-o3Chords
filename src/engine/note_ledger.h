@@ -25,21 +25,28 @@ class NoteLedgerSink {
 // the single-note ones.
 class NoteLedger {
  public:
-  static constexpr uint8_t kMaxVoices = 32;
+  // Voices are counted per route: a note going out over USB and BLE takes two.
+  // Chord, harp strings, solo and drones together stay below half of this.
+  static constexpr uint8_t kMaxVoices = 64;
   static constexpr uint8_t kMaxTokens = 64;
 
   explicit NoteLedger(NoteLedgerSink* sink = nullptr) : sink_(sink) {}
   void set_sink(NoteLedgerSink* sink) { sink_ = sink; }
 
-  bool acquire(const app::contract::NoteIntent& intent, app::contract::VoiceToken& token);
+  // A note that already sounds for another owner normally just gains an owner.
+  // With `restrike` it is also attacked again on the wire, for producers whose
+  // attack must be heard whoever else holds the note.
+  bool acquire(const app::contract::NoteIntent& intent, app::contract::VoiceToken& token,
+               bool restrike = false);
   bool acquire_batch(const app::contract::NoteIntent* intents, size_t count,
-                     app::contract::VoiceToken* tokens);
+                     app::contract::VoiceToken* tokens, bool restrike = false);
   bool release(app::contract::VoiceToken token);
   uint8_t release_source(app::contract::SourceId source);
   void invalidate_source(app::contract::SourceId source);
   void panic();
   uint8_t active_voices() const { std::lock_guard<std::recursive_mutex> lock(mutex_); return active_voices_; }
   uint8_t active_tokens() const { std::lock_guard<std::recursive_mutex> lock(mutex_); return active_tokens_; }
+  // Each sounding note once, however many routes and channels carry it.
   util::FixedVec<uint8_t, kMaxVoices> active_notes() const;
   app::contract::Generation generation() const { std::lock_guard<std::recursive_mutex> lock(mutex_); return generation_; }
   app::contract::Generation generation_for(app::contract::SourceId source) const;

@@ -38,7 +38,7 @@ struct Settings {
   char key[4] = "C";             // e.g. "C", "F#", "Bb"
   char scale[16] = "Major";      // e.g. "Major", "Minor"
   uint8_t midi_channel = 0;      // 0-15
-  uint8_t velocity = 110;        // 1-127
+  uint8_t velocity = 90;         // 1-127
 
   // Play behavior
   PerformanceMode mode = PerformanceMode::kChord;

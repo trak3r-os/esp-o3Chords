@@ -31,12 +31,14 @@ struct InputContext {
 };
 
 // Shared helpers used by both keypad and joystick input processors.
-// NOTES family manages every note it plays directly through these — no
-// source routes through Engine::play_notes(), so the channel it sounds on is
-// always the one the caller asks for, never the engine's fixed lead channel.
+// The NOTES presets that hold a note for as long as the stick asks (Lead,
+// Bass, Drone) play it through these, on the channel the caller names. Harp's
+// strings end by themselves and go through Engine::pluck() instead.
 void joy_notes_off(InputContext& ctx);
 void joy_stop_drone(InputContext& ctx, uint8_t direction);
 void joy_all_notes_off(InputContext& ctx);
+// Sends the controllers the stick has moved back to where they rest.
+void joy_rest_controllers(InputContext& ctx);
 void joy_add_note(InputContext& ctx, uint8_t note, uint8_t channel, uint8_t velocity);
 void joy_play_notes(InputContext& ctx, const std::vector<uint8_t>& notes,
                     uint8_t channel, uint8_t velocity, bool one_shot, uint16_t note_length_ms);
@@ -56,12 +58,22 @@ void joy_cycle_mode_config(InputContext& ctx);
 // Returns false, changing nothing, when `next` does not validate.
 bool commit_config(InputContext& ctx, contract::Config next);
 
+// Programs the receiving synths' pitch bend range to match the engine's on
+// every active channel (RPN 0x0000). A synth whose range differs would bend
+// several times too far, or not enough.
+void send_bend_range(InputContext& ctx);
+
 // The note/bend/drone reset apply_joystick_mode() performs on every family or
 // preset change, without touching Config itself. Exposed so a caller that
 // already knows exactly which family parameters it wants (e.g. a test
 // building one migration-table row) doesn't have to go through a
 // JoystickPlayMode/RecipeId proxy to get the same clean-slate guarantee.
 void reset_joystick_gesture_state(InputContext& ctx);
+
+// For when something else takes the stick, such as its calibration: lets go of
+// what it holds, and afterwards it plays only once it has been back at the
+// centre. A stick still pushed by then is not a new push.
+void suspend_joystick(InputContext& ctx);
 
 // Joy-mode filter helpers — canonical source of the chord/lead filter lists.
 // chord_context=true → chord filter, false → lead filter.

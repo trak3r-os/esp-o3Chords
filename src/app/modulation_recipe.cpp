@@ -12,7 +12,7 @@ CcPair cc_pair_for_preset(uint8_t preset, uint8_t custom_x, uint8_t custom_y) {
 }
 
 int16_t deadzone_units(uint8_t percent) {
-  return static_cast<int16_t>(std::min<int32_t>(percent, 90) * kAxisFullScale / 100);
+  return static_cast<int16_t>(std::min<int32_t>(percent, kMaxDeadzonePercent) * kAxisFullScale / 100);
 }
 
 int16_t apply_deadzone(int16_t value, int16_t deadzone) {
@@ -23,17 +23,21 @@ int16_t apply_deadzone(int16_t value, int16_t deadzone) {
   return static_cast<int16_t>(value < 0 ? -scaled : scaled);
 }
 
-uint8_t axis_to_cc(int16_t value, int16_t deadzone, Curve curve) {
-  const int16_t centered = apply_deadzone(value, deadzone);
-  float normalized = (static_cast<float>(centered) + kAxisFullScale) / (2.0f * kAxisFullScale);
-  normalized = std::max(0.0f, std::min(1.0f, normalized));
-  if (curve == Curve::Exponential) normalized *= normalized;
-  if (curve == Curve::Logarithmic) normalized = std::sqrt(normalized);
-  return static_cast<uint8_t>(normalized * 127.0f);
+int16_t apply_curve(int16_t value, Curve curve) {
+  if (curve == Curve::Linear) return value;
+  const float travel = std::min(1.0f, std::abs(static_cast<float>(value)) / kAxisFullScale);
+  const float shaped = curve == Curve::Exponential ? travel * travel : std::sqrt(travel);
+  return static_cast<int16_t>(std::lround(std::copysign(shaped * kAxisFullScale, static_cast<float>(value))));
 }
 
-int16_t axis_to_bend(int16_t value, int16_t deadzone) {
-  const int32_t centered = apply_deadzone(value, deadzone);
+uint8_t axis_to_cc(int16_t value, int16_t deadzone, Curve curve) {
+  const int16_t centered = apply_curve(apply_deadzone(value, deadzone), curve);
+  const float normalized = (static_cast<float>(centered) + kAxisFullScale) / (2.0f * kAxisFullScale);
+  return static_cast<uint8_t>(std::clamp(normalized, 0.0f, 1.0f) * 127.0f);
+}
+
+int16_t axis_to_bend(int16_t value, int16_t deadzone, Curve curve) {
+  const int32_t centered = apply_curve(apply_deadzone(value, deadzone), curve);
   const int32_t bend = centered * 8192 / kAxisFullScale;
   return static_cast<int16_t>(std::clamp<int32_t>(bend, -8192, 8191));
 }

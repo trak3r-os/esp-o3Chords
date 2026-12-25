@@ -7,9 +7,11 @@ static const char* TAG = "Storage";
 namespace drivers {
 
 bool Storage::begin() {
+  // Until the store is open nothing can be saved, and saying so beats failing
+  // the same write every second.
+  settings_write_blocked_ = true;
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-    settings_write_blocked_ = true;
     ESP_LOGE(TAG, "NVS version/space error; refusing automatic erase");
     return false;
   }
@@ -25,7 +27,19 @@ bool Storage::begin() {
     return false;
   }
 
+  settings_write_blocked_ = false;
   ESP_LOGI(TAG, "NVS initialized successfully");
+  return true;
+}
+
+bool Storage::allow_overwrite() {
+  if (nvs_handle_ == 0) {
+    // The partition itself is unusable (full, or written by another version):
+    // nothing in it can be read or kept, so starting it afresh is what is left.
+    ESP_LOGW(TAG, "Erasing the unusable NVS partition at the user's request");
+    if (nvs_flash_erase() != ESP_OK || !begin()) return false;
+  }
+  settings_write_blocked_ = false;
   return true;
 }
 
@@ -121,14 +135,16 @@ app::contract::LoadResult Storage::load_config() {
     if (nvs_get_blob(nvs_handle_, kConfigV2Key, blob, &read) != ESP_OK) { settings_write_blocked_ = true; result.status = app::contract::LoadStatus::IOError; return result; }
     auto decoded = app::config::decode(blob, read, result.config);
     bool migrated = false;
-    if (decoded.status == app::config::DecodeStatus::Unsupported && decoded.source_version == 3) {
-      // v3 -> v4: the v4 wire format is smaller (fewer joystick fields and
-      // presets). A v3 blob is still a valid, readable config —
+    if (decoded.status == app::config::DecodeStatus::Unsupported && decoded.source_version == 4) {
+      decoded = app::config::migrate_v4(blob, read, result.config);
+      migrated = decoded.status == app::config::DecodeStatus::Valid;
+    } else if (decoded.status == app::config::DecodeStatus::Unsupported && decoded.source_version == 3) {
+      // The wire format after v3 has fewer joystick fields. A v3 blob is still a valid, readable config —
       // migrate it rather than rejecting it outright.
       decoded = app::config::migrate_v3(blob, read, result.config);
       migrated = decoded.status == app::config::DecodeStatus::Valid;
     } else if (decoded.status == app::config::DecodeStatus::Unsupported && decoded.source_version == 2) {
-      // v2 -> v4 (through v3's migration table): v3 grew the wire format to
+      // v3 grew the wire format to
       // carry the joystick family parameters. A v2 blob is still a valid,
       // readable config — migrate it rather than rejecting it outright.
       decoded = app::config::migrate_v2(blob, read, result.config);

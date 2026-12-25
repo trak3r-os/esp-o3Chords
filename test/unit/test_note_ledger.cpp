@@ -37,14 +37,15 @@ static void test_panic_clears_even_when_released_twice() {
 static void test_batch_is_atomic_when_capacity_is_insufficient() {
   LedgerSink sink; engine::NoteLedger ledger(&sink);
   app::contract::VoiceToken held{};
-  for (uint8_t i = 0; i < 31; ++i)
-    ASSERT_TRUE(ledger.acquire(note(9, 0, static_cast<uint8_t>(i + 30)), held));
+  constexpr uint8_t kNearlyFull = engine::NoteLedger::kMaxVoices - 1;
+  for (uint8_t i = 0; i < kNearlyFull; ++i)
+    ASSERT_TRUE(ledger.acquire(note(9, 0, i), held));
   app::contract::NoteIntent triad[3] = {note(10, 0, 90), note(10, 0, 91), note(10, 0, 92)};
   app::contract::VoiceToken tokens[3]{};
   const int before = sink.ons;
   ASSERT_FALSE(ledger.acquire_batch(triad, 3, tokens));
   ASSERT_EQ(sink.ons, before);
-  ASSERT_EQ(ledger.active_tokens(), 31);
+  ASSERT_EQ(ledger.active_tokens(), kNearlyFull);
 }
 
 static void test_token_ids_survive_wraparound_while_a_note_is_held() {

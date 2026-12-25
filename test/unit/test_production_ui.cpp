@@ -43,7 +43,7 @@ struct UiContext {
 
   // Recalls a preset through the Recipe row, as rotating the encoder does.
   void preset(app::PresetId id) {
-    for (int i = 0; i < 8 && state.config().active_preset != id; ++i)
+    for (int i = 0; i < static_cast<int>(app::PresetId::kCount) && state.config().active_preset != id; ++i)
       edit(app::contract::ParamId::JoystickRecipe, 1);
     ui.navigation_mode = app::contract::NavigationMode::Play;
     ui.joystick_mode = true;
@@ -102,7 +102,7 @@ static void navigation_filters_and_renderer_follow_selection() {
   app::prod::encoder_click(c.input, c.ui);  // execute reset
   ASSERT_EQ(c.state.config().joystick.recipe_id, app::contract::RecipeId::Expression);
   // Reset restores the factory defaults, not a bare Config{}.
-  ASSERT_EQ(c.state.config().velocity, 110);
+  ASSERT_EQ(c.state.config().velocity, 90);
   ASSERT_EQ(c.state.config().usb_role, app::contract::UsbRole::Device);
   app::prod::encoder_turn(c.input, c.ui, 2);  // past Reboot to the DFU row.
   model = app::prod::model_snapshot(c.input, c.ui);
@@ -165,12 +165,12 @@ static void scale_param_reaches_every_genre_mode() {
 }
 
 static void recipe_overrides_keypad_and_home_are_real() {
-  // "Recipe" walks the factory presets; default is
-  // kLead(0), so one step forward lands on kBass(1). JoystickXTarget/YTarget/
+  // "Recipe" walks the factory presets. JoystickXTarget/YTarget/
   // Curve are vestigial wire-compat fields no preset touches any more, so
   // each just starts from its own default and takes the delta directly.
   UiContext c;
-  c.edit(app::contract::ParamId::JoystickRecipe, 1);  // Lead -> Bass.
+  c.preset(app::PresetId::kBass);
+  c.ui.joystick_mode = false;
   c.edit(app::contract::ParamId::JoystickXTarget, 10);
   c.edit(app::contract::ParamId::JoystickYTarget, 5);
   c.edit(app::contract::ParamId::JoystickCurve, 1);
@@ -185,19 +185,19 @@ static void recipe_overrides_keypad_and_home_are_real() {
 
   c.ui.navigation_mode = app::contract::NavigationMode::Play;
   c.render();
-  ASSERT_TRUE(line_contains("C Major"));
+  ASSERT_TRUE(line_contains("Major"));
 }
 
-// Golden framebuffer snapshot for the play screen: key/scale header, the sounding chord with its degree, tension
-// and notes, the register readout, the chord-name pads with the 8/9
-// inversion keys, and the focused-setting footer. Degree I held and sounding.
+// Golden framebuffer snapshot for the play screen: key, scale and beat in the
+// header, the chord with its degree and notes, the keyboard, and the
+// focused-setting footer. Degree I held and sounding.
 static void play_screen_matches_golden() {
   UiContext c;
   auto cfg = c.state.config();
   cfg.play_trigger = 1;  // Hold.
   cfg.roll_ms = 18;
   // Explicit, not assumed: a fresh Config comes from Settings' defaults
-  // (velocity 110), not Config{}'s own member default.
+  // (velocity 90), not Config{}'s own member default.
   cfg.velocity = 100;
   ASSERT_TRUE(app::commit_config(c.input, cfg));
   app::prod::process_keypad_events(c.input, c.ui, {{0, true}});  // Degree I, held.
@@ -218,17 +218,14 @@ static void play_screen_matches_golden() {
   c.render();
   // Content checks independent of exact pixel position, so a golden update
   // still has something catching a wrong VALUE (not just a moved pixel).
-  ASSERT_TRUE(line_contains("C Major"));     // row 0: key and scale
-  ASSERT_TRUE(line_contains("I T0"));        // degree and tension
-  ASSERT_TRUE(line_contains("O+0 I:AR"));    // register readout
-  ASSERT_TRUE(line_contains("C E G"));       // sounding notes
-  ASSERT_TRUE(line_contains("1C"));          // pad 1, sounding: knocked out whole
-  ASSERT_TRUE(line_contains("Dm"));
-  ASSERT_TRUE(line_contains("8 Inv-"));
-  ASSERT_TRUE(line_contains("9 Inv+"));
+  ASSERT_TRUE(line_contains("Major"));       // header: the scale
+  ASSERT_TRUE(line_contains("120"));         // and the tempo
+  ASSERT_TRUE(line_contains("C E G"));       // the chord's notes
   ASSERT_TRUE(line_contains("Velocity"));    // footer: the PLAY cursor's default slot
   ASSERT_TRUE(line_contains("100"));
   ASSERT_FALSE(line_contains("READY"));
+  ASSERT_FALSE(line_contains("Dm"));         // the chord map has given way to the chord
+  ASSERT_FALSE(line_contains("Oct"));        // register at rest: nothing to say
 
   std::string message;
   const bool ok = golden::check("play_screen", golden::dump_screen(c.oled), message);
@@ -242,13 +239,16 @@ static void play_screen_footer_follows_the_cursor() {
   UiContext c;
   auto cfg = c.state.config();
   cfg.roll_ms = 18;
+  cfg.play_trigger = 0;  // Shot: with Hold, Duration has no effect and is passed over
   ASSERT_TRUE(app::commit_config(c.input, cfg));
   c.render();
-  ASSERT_TRUE(line_contains("READY"));
-  ASSERT_TRUE(line_contains("Press a chord key"));
-  ASSERT_TRUE(line_contains("O+0 I:A"));
+  // No chord yet: the screen is a map of what each key plays.
+  for (const char* chord : {"C", "Dm", "Em", "F", "G", "Am"}) ASSERT_TRUE(line_contains(chord));
+  ASSERT_TRUE(line_contains("Inv-"));
+  ASSERT_TRUE(line_contains("Inv+"));
+  ASSERT_FALSE(line_contains("READY"));
   ASSERT_TRUE(line_contains("Velocity"));
-  ASSERT_TRUE(line_contains("110"));
+  ASSERT_TRUE(line_contains("90"));
 
   app::prod::button_bak(c.input, c.ui);  // Velocity -> Roll
   c.render();
@@ -265,8 +265,8 @@ static void play_screen_footer_follows_the_cursor() {
   ASSERT_TRUE(line_contains("250ms"));
 }
 
-// An armed colour is announced on the play screen, right-aligned on row 0,
-// and the next chord key plays with it.
+// An armed colour is announced in the play screen's header, and the next chord
+// key plays with it.
 static void play_screen_shows_an_armed_colour() {
   UiContext c;
   c.preset(app::PresetId::kColors);
@@ -282,7 +282,6 @@ static void play_screen_shows_an_armed_colour() {
   ASSERT_STREQ(model.pad_symbols[1], "Dm");  // the pads keep showing the scale's own chords
   c.render();
   ASSERT_TRUE(line_contains("+add9"));
-  ASSERT_TRUE(line_contains("Dadd9"));
   ASSERT_TRUE(line_contains("D F# A E"));
 
   // Disarming removes the tag.
@@ -292,40 +291,35 @@ static void play_screen_shows_an_armed_colour() {
   ASSERT_FALSE(line_contains("+add9"));
 }
 
-// Row 0 is "key scale" left-aligned against the roman-numeral/tension token
-// right-aligned, inside a 21-character budget (production_render.cpp's
-// pair()). "Harmonic Minor" (14 chars) is now the longest reachable name,
-// one longer than "Natural Minor". pair() clips the left string rather than
-// overflowing, so with a chord held (the tightest case — the right side
-// takes its own space) the tail of the name is what gives, not the layout.
-static void play_screen_row0_survives_the_longest_scale_name() {
+// The longest scale name shares the header with the tempo, the beat and the
+// transports; with a chord held nothing on the screen may push it out.
+static void play_screen_header_survives_the_longest_scale_name() {
   UiContext c;
   for (int i = 0; i < 2; ++i) c.edit(app::contract::ParamId::Scale, 1);  // -> Harmonic Minor
   ASSERT_STREQ(c.state.config().scale_name, "Harmonic Minor");
+  c.edit(app::contract::ParamId::Key, 1);                      // -> C#, the widest key
   c.ui.navigation_mode = app::contract::NavigationMode::Play;  // edit() above left it in Edit.
   app::prod::process_keypad_events(c.input, c.ui, {{0, true}});  // Degree I, held.
   c.render();
-  ASSERT_TRUE(line_contains("C"));         // key
-  ASSERT_TRUE(line_contains("Harmonic"));  // scale name is not dropped outright
-  ASSERT_TRUE(line_contains("C Harmonic Minor"));  // whole name fits on row 0
-  ASSERT_TRUE(line_contains("i T0"));      // degree and tension sit on their own row
+  ASSERT_TRUE(line_contains("Harmonic Minor"));
+  ASSERT_TRUE(line_contains("120"));
 }
 
 // Golden framebuffer snapshots for the
 // two screens draw_model() renders generically for every ParamId rather than
-// per-family: the Select-mode row list (production_render.cpp's `listScreen`
-// block, the PLAY EDIT/SYSTEM row picker) and the Edit-mode single-value
-// editor (`valueEditor`, the large centered value with a min/max bar).
+// per-family: the Select-mode row list and the Edit-mode single-value editor
+// (the large number over a bar with both ends of its range).
 static void select_list_screen_matches_golden() {
   UiContext c;
   c.input.nav.active_degree = 1;
-  app::prod::button_menu(c.input, c.ui);  // Play -> Select, Chord filter, default row = Velocity.
+  app::prod::button_menu(c.input, c.ui);  // Play -> Select, Chord filter, default row = Key.
   ASSERT_EQ(c.ui.navigation_mode, app::contract::NavigationMode::Select);
   ASSERT_EQ(c.ui.parameter_filter, app::contract::ParameterFilter::Chord);
   c.render();
-  ASSERT_TRUE(line_contains("PLAY EDIT"));
+  ASSERT_TRUE(line_contains("Chords"));
+  ASSERT_TRUE(line_contains("Tonality"));  // the selected row's section
+  ASSERT_TRUE(line_contains("Key"));
   ASSERT_TRUE(line_contains("Velocity"));
-  ASSERT_TRUE(line_contains("1/"));  // row counter, top-right of the header
 
   std::string message;
   const bool ok = golden::check("select_list_screen", golden::dump_screen(c.oled), message);
@@ -338,8 +332,9 @@ static void edit_value_screen_matches_golden() {
   c.edit(app::contract::ParamId::Velocity, 5);  // Select -> Edit leaves navigation_mode = Edit.
   ASSERT_EQ(c.ui.navigation_mode, app::contract::NavigationMode::Edit);
   c.render();
-  ASSERT_TRUE(line_contains("PLAY EDIT"));
   ASSERT_TRUE(line_contains("Velocity"));
+  ASSERT_TRUE(line_contains("95"));
+  ASSERT_TRUE(line_contains("127"));  // the top of the range
 
   std::string message;
   const bool ok = golden::check("edit_value_screen", golden::dump_screen(c.oled), message);
@@ -352,40 +347,38 @@ static void edit_value_screen_matches_golden() {
 // (gesture=walk, the scale strip).
 static void notes_clock_screen_matches_golden() {
   UiContext c;
-  c.edit(app::contract::ParamId::JoystickRecipe, 1);  // Lead -> Bass (clock).
+  c.preset(app::PresetId::kBass);
   ASSERT_EQ(c.state.config().active_preset, app::PresetId::kBass);
   ASSERT_TRUE(c.state.config().joy_families.notes.gesture == app::NoteGesture::kClock);
   c.ui.joystick_mode = true;
   c.ui.navigation_mode = app::contract::NavigationMode::Play;  // edit() above left it in Edit.
   c.render();
-  ASSERT_TRUE(line_contains("NOTES"));
-  ASSERT_TRUE(line_contains("Bass"));   // Recipe, knocked out on row 1
+  ASSERT_TRUE(line_contains("Bass"));   // the preset, held by the encoder
   ASSERT_TRUE(line_contains("Scale"));  // the push-reachable parameter: Source
   ASSERT_TRUE(line_contains("C2"));     // N: the root, two octaves down (octave 4 = MIDI 60)
   ASSERT_TRUE(line_contains("E2"));     // E
-  ASSERT_TRUE(line_contains("Mono O-2 ch1"));
-  ASSERT_TRUE(line_contains("v100"));   // Vel mode = Fixed: the fixed velocity
-  ASSERT_FALSE(line_contains("vDist"));
-  ASSERT_TRUE(line_contains("C Major"));
-  ASSERT_TRUE(line_contains("O+0 I:A"));
+  ASSERT_TRUE(line_contains("Major"));
+  ASSERT_TRUE(line_contains("8 ways, 8 bass notes"));  // what the stick does
 
   std::string message;
   const bool ok = golden::check("notes_clock_screen", golden::dump_screen(c.oled), message);
   if (!ok) std::fprintf(stderr, "  %s\n", message.c_str());
   ASSERT_TRUE(ok);
 
-  // Vel mode = Distance replaces the fixed velocity with "vDist".
+  // Pushed, the screen names the note and how hard it plays; with Vel mode =
+  // Distance the stick decides that, so there is no fixed velocity to show.
+  c.js.physical_dir = 0;
+  c.render();
+  ASSERT_TRUE(line_contains("Vel 100"));
   c.edit(app::contract::ParamId::NotesVelMode, 1);
   c.ui.navigation_mode = app::contract::NavigationMode::Play;
   c.render();
-  ASSERT_TRUE(line_contains("vDist"));
-  ASSERT_FALSE(line_contains("v100"));
+  ASSERT_FALSE(line_contains("Vel 100"));
 }
 
 static void notes_walk_screen_matches_golden() {
   UiContext c;
-  // A fresh Config already has Lead recalled (source=scale, gesture=walk):
-  // no Recipe round trip is needed to get the preset's own parameters.
+  c.preset(app::PresetId::kLead);
   ASSERT_EQ(c.state.config().active_preset, app::PresetId::kLead);
   ASSERT_TRUE(c.state.config().joy_families.notes.source == app::NoteSource::kScale);
   ASSERT_TRUE(c.state.config().joy_families.notes.gesture == app::NoteGesture::kWalk);
@@ -393,15 +386,12 @@ static void notes_walk_screen_matches_golden() {
   ASSERT_TRUE(c.state.config().joy_families.notes.channel == app::NoteChannel::kLead);
   c.ui.joystick_mode = true;
   c.render();
-  ASSERT_TRUE(line_contains("NOTES"));
-  ASSERT_TRUE(line_contains("Lead"));   // Recipe, knocked out on row 1
+  ASSERT_TRUE(line_contains("Lead"));   // the preset, held by the encoder
   ASSERT_TRUE(line_contains("Scale"));
-  ASSERT_TRUE(line_contains("C4"));     // the walk starts on middle C
-  ASSERT_TRUE(line_contains("^ D4"));
-  ASSERT_TRUE(line_contains("v C5"));
-  ASSERT_TRUE(line_contains("B4"));     // the strip is one octave, C4..C5
-  ASSERT_TRUE(line_contains("< Vel >"));
-  ASSERT_TRUE(line_contains("v100"));
+  ASSERT_TRUE(line_contains("C5"));     // the walk starts above the keypad's chords
+  for (const char* step : {"D", "E", "F", "G", "A", "B"}) ASSERT_TRUE(line_contains(step));
+  ASSERT_TRUE(line_contains("Vel 100"));
+  ASSERT_TRUE(line_contains("Up/down plays a scale"));
 
   std::string message;
   const bool ok = golden::check("notes_walk_screen", golden::dump_screen(c.oled), message);
@@ -413,48 +403,41 @@ static void notes_walk_screen_matches_golden() {
 // per axis).
 static void cont_screen_matches_golden() {
   UiContext c;
-  c.edit(app::contract::ParamId::JoystickRecipe, 7);  // Lead -> Macro (CONT).
+  c.preset(app::PresetId::kMacro);
   ASSERT_EQ(c.state.config().active_preset, app::PresetId::kMacro);
   c.ui.joystick_mode = true;
   c.ui.navigation_mode = app::contract::NavigationMode::Play;
   c.render();
-  ASSERT_TRUE(line_contains("CONT"));
-  ASSERT_TRUE(line_contains("Macro"));  // Recipe, knocked out on row 1
-  ASSERT_TRUE(line_contains("X CC1"));
-  ASSERT_TRUE(line_contains("Y CC11"));
-  ASSERT_TRUE(line_contains("Curve lin"));
-  ASSERT_TRUE(line_contains("DZ 10%"));  // the ContDeadzone parameter
+  ASSERT_TRUE(line_contains("Macro"));  // the preset, held by the encoder
+  ASSERT_TRUE(line_contains("CC1 Mod wheel"));
+  ASSERT_TRUE(line_contains("CC11 Expression"));
 
   std::string message;
   const bool ok = golden::check("cont_screen", golden::dump_screen(c.oled), message);
   if (!ok) std::fprintf(stderr, "  %s\n", message.c_str());
   ASSERT_TRUE(ok);
 
-  // The row follows the parameters it names.
-  c.edit(app::contract::ParamId::ContDeadzone, 15);
-  c.edit(app::contract::ParamId::ContCurve, 1);
+  // Each axis is named after what it sends.
   c.edit(app::contract::ParamId::ContXTarget, 1);  // CC -> Aftertouch
+  c.edit(app::contract::ParamId::ContYCc, 74 - 11);
   c.ui.navigation_mode = app::contract::NavigationMode::Play;
   c.render();
-  ASSERT_TRUE(line_contains("DZ 25%"));
-  ASSERT_TRUE(line_contains("Curve exp"));
-  ASSERT_FALSE(line_contains("X CC1"));
+  ASSERT_TRUE(line_contains("Aftertouch"));
+  ASSERT_TRUE(line_contains("CC74 Cutoff"));
+  ASSERT_FALSE(line_contains("Mod wheel"));
 }
 
 // Golden framebuffer snapshot for CHORD/Colors: the 8-way compass of
 // qualities. A direction arms its quality for the next chord key; the armed
-// cell is underlined and row 6 names what the next chord will get.
+// cell is outlined and the left column names what the next chord will get.
 static void chord_colors_screen_matches_golden() {
   UiContext c;
   c.preset(app::PresetId::kColors);
   ASSERT_EQ(c.state.config().active_preset, app::PresetId::kColors);
   c.render();
-  ASSERT_TRUE(line_contains("CHORD"));
-  ASSERT_TRUE(line_contains("Colors"));  // Recipe, knocked out on row 1
-  ASSERT_TRUE(line_contains("CLSC"));    // the push-reachable parameter: Palette
-  ASSERT_TRUE(line_contains("Next chord"));
-  ASSERT_TRUE(line_contains("as scale"));   // nothing armed
-  ASSERT_FALSE(line_contains("Retrig"));
+  ASSERT_TRUE(line_contains("Colors"));   // the preset, held by the encoder
+  ASSERT_TRUE(line_contains("Classic"));  // the push-reachable parameter: Palette
+  ASSERT_FALSE(line_contains("Next chord"));  // nothing armed
 
   app::prod::process_keypad_events(c.input, c.ui, {{0, true}});  // Degree I, held.
   app::dispatch_keypad_joy_direction(c.input, 1);   // NE -> add9, armed...
@@ -462,10 +445,9 @@ static void chord_colors_screen_matches_golden() {
   ASSERT_STREQ(c.engine.modifier().quality_name(), "add9");
   c.render();
   ASSERT_TRUE(line_contains("Next chord"));
-  ASSERT_FALSE(line_contains("as scale"));
+  ASSERT_TRUE(line_contains("add9"));
   ASSERT_TRUE(line_contains("maj7"));
   ASSERT_TRUE(line_contains("sus4"));
-  ASSERT_TRUE(line_contains("O+0 I:AR"));
 
   std::string message;
   const bool ok = golden::check("chord_colors_screen", golden::dump_screen(c.oled), message);
@@ -473,27 +455,23 @@ static void chord_colors_screen_matches_golden() {
   ASSERT_TRUE(ok);
 }
 
-// CHORD/Voicings shares the compass, with voicing names in the cells and
-// row 6 reading the Voicing parameter the stick writes.
+// CHORD/Voicings shares the compass, with voicing names in the cells and the
+// one in force outlined.
 static void chord_voicings_screen_names_the_voicing() {
   UiContext c;
   c.preset(app::PresetId::kVoicings);
   c.render();
-  ASSERT_TRUE(line_contains("CHORD"));
   ASSERT_TRUE(line_contains("Voicings"));
-  ASSERT_TRUE(line_contains("Voicing"));
-  ASSERT_TRUE(line_contains("Default"));
-  ASSERT_TRUE(line_contains("Drop2"));
-  ASSERT_TRUE(line_contains("Guitar"));
+  for (const char* name : {"Default", "Close", "Drop2", "Drop3", "Open", "Shell", "Rootless", "Guitar"})
+    ASSERT_TRUE(line_contains(name));
   ASSERT_FALSE(line_contains("Next chord"));
-  ASSERT_FALSE(line_contains("Retrig"));
+  const std::string before = golden::dump_screen(c.oled);
 
   app::dispatch_keypad_joy_direction(c.input, 6);   // S -> Open
   app::dispatch_keypad_joy_direction(c.input, -1);
   ASSERT_EQ(c.state.config().voicing_spread, static_cast<uint8_t>(engine::VoicingSpread::kOpen));
   c.render();
-  ASSERT_TRUE(line_contains("Voicing"));
-  ASSERT_TRUE(line_contains("Open"));
+  ASSERT_TRUE(before != golden::dump_screen(c.oled));  // the outline moved
   // The play screen's Voicing slot reads the same value.
   c.ui.joystick_mode = false;
   while (app::prod::model_snapshot(c.input, c.ui).navigation.parameter != app::contract::ParamId::Voicing)
@@ -509,17 +487,14 @@ static void chord_discover_screen_shows_the_ranked_palette() {
   c.preset(app::PresetId::kDiscover);
   app::prod::process_keypad_events(c.input, c.ui, {{0, true}});
   c.render();
-  ASSERT_TRUE(line_contains("CHORD"));
   ASSERT_TRUE(line_contains("Discover"));
-  ASSERT_TRUE(line_contains("7THS"));
-  ASSERT_TRUE(line_contains("Next chord"));
-  ASSERT_TRUE(line_contains("as scale"));
+  ASSERT_TRUE(line_contains("Sevenths"));
+  ASSERT_TRUE(line_contains("Suggests a chord"));
 }
 
-// The wheel: ParamId::Key's own editor, in place of the generic bar-graph
-// value screen. Degree I made dominant (a foreign Bb in C major) gives
-// suggest_modulation() a real destination to suggest, and pivot_chord_mask()
-// a real pivot chord to name.
+// The wheel: ParamId::Key's own editor, in place of the generic value screen.
+// Degree I made dominant (a foreign Bb in C major) leads to F, the neighbour
+// on the circle of fifths, and Dm is the chord both keys share.
 static void key_wheel_shows_modulation_hint_for_a_foreign_chord() {
   UiContext c;
   c.engine.progression().steps_mutable()[0].chord_quality = "dom7";  // I7: C E G Bb.
@@ -528,10 +503,10 @@ static void key_wheel_shows_modulation_hint_for_a_foreign_chord() {
   c.ui.selected_parameter = app::contract::ParamId::Key;
   c.render();
   ASSERT_TRUE(line_contains("KEY"));
-  ASSERT_TRUE(line_contains("C"));       // current key, knocked out on row 0
-  ASSERT_TRUE(line_contains("->"));      // a real destination was found
-  ASSERT_TRUE(line_contains("via"));     // ... with a named pivot chord
-  ASSERT_FALSE(line_contains("Hold chord for hints"));  // not the no-suggestion fallback
+  ASSERT_TRUE(line_contains("\x88 F"));   // arrow to the destination
+  ASSERT_TRUE(line_contains("via"));
+  ASSERT_TRUE(line_contains("Dm"));      // the pivot, named as its key plays it
+  ASSERT_FALSE(line_contains("Hold a chord"));  // not the no-suggestion fallback
 }
 
 // With nothing sounding there is nothing foreign, so suggest_modulation()
@@ -543,8 +518,8 @@ static void key_wheel_falls_back_without_a_sounding_chord() {
   c.ui.selected_parameter = app::contract::ParamId::Key;
   c.render();
   ASSERT_TRUE(line_contains("KEY"));
-  ASSERT_TRUE(line_contains("circle of fifths"));
-  ASSERT_TRUE(line_contains("Hold chord for hints"));
+  ASSERT_TRUE(line_contains("Major"));
+  ASSERT_TRUE(line_contains("Hold a chord"));
   ASSERT_FALSE(line_contains("via"));
 }
 
@@ -554,7 +529,7 @@ static void key_wheel_falls_back_without_a_sounding_chord() {
 // OLED renders from, not just parameters::visible() in isolation.
 static void joystick_edit_menu_lists_the_active_familys_rows() {
   UiContext c;
-  c.ui.joystick_mode = true;
+  c.preset(app::PresetId::kLead);
   app::prod::button_menu(c.input, c.ui);  // Play -> Select, filter = Joystick
   auto model = app::prod::model_snapshot(c.input, c.ui);
   ASSERT_EQ(model.config.active_preset, app::PresetId::kLead);  // NOTES family
@@ -574,8 +549,8 @@ static void joystick_edit_menu_lists_the_active_familys_rows() {
   ASSERT_EQ(model.rows[0].parameter, app::contract::ParamId::JoystickRecipe);
 
   // Switching Recipe to a CHORD preset must swap the whole block, not
-  // accumulate NOTES rows alongside CHORD ones. kLead(0) -> kColors(3).
-  c.edit(app::contract::ParamId::JoystickRecipe, 3);
+  // accumulate NOTES rows alongside CHORD ones.
+  c.preset(app::PresetId::kColors);
   ASSERT_EQ(c.state.config().active_preset, app::PresetId::kColors);
   c.ui.navigation_mode = app::contract::NavigationMode::Select;
   c.ui.parameter_filter = app::contract::ParameterFilter::Joystick;
@@ -595,20 +570,19 @@ static void joystick_edit_menu_lists_the_active_familys_rows() {
   }
 }
 
-// Channel is a bare 1-16 number (the row label already says "channel");
-// this also guards draw_value()'s double-size centering, which used to
-// draw at a fixed x=32 and could run values past the 128px display.
+// A channel is shown as players count it, 1-16, with both ends of the range.
 static void channel_edit_screen_shows_the_full_number() {
   UiContext c;
-  c.edit(app::contract::ParamId::ChordChannel, 15);  // 0 -> 15 (displayed "16").
+  c.edit(app::contract::ParamId::ChordChannel, 11);  // 0 -> 11 (displayed "12").
   c.render();
+  ASSERT_TRUE(line_contains("Chord channel"));
+  ASSERT_TRUE(line_contains("12"));
   ASSERT_TRUE(line_contains("16"));
-  ASSERT_FALSE(line_contains("Channel"));
 
   c.edit(app::contract::ParamId::LeadChannel, 9);  // 0 -> 9 (displayed "10").
   c.render();
+  ASSERT_TRUE(line_contains("Joy channel"));
   ASSERT_TRUE(line_contains("10"));
-  ASSERT_FALSE(line_contains("Channel"));
 }
 
 static void quick_id_feedback_save_pending_and_input_release_are_observable() {
@@ -623,8 +597,8 @@ static void quick_id_feedback_save_pending_and_input_release_are_observable() {
   ASSERT_EQ(edit_model.feedback.value, 121);
   ASSERT_TRUE(edit_model.settings_dirty);
   c.render();
-  ASSERT_TRUE(line_contains("EDIT"));
-  ASSERT_TRUE(line_contains("121 BPM"));
+  ASSERT_TRUE(line_contains("121"));
+  ASSERT_TRUE(line_contains("BPM"));
 
   app::prod::button_back(c.input, c.ui);
   app::prod::encoder_turn(c.input, c.ui, -10); // Explore Key without editing.
@@ -648,10 +622,10 @@ static void quick_id_feedback_save_pending_and_input_release_are_observable() {
   c.edit(app::contract::ParamId::KeypadAsJoy, 1);
   c.ui.navigation_mode = app::contract::NavigationMode::Play;
   app::prod::process_keypad_events(c.input, c.ui, {{0, true}});
-  ASSERT_EQ(c.js.keypad_dir, 5);
+  ASSERT_EQ(c.js.keypad_dir, 3);
   stub::joy_reset();
   app::process_joystick(c.input, c.joystick, drivers::JoystickAnalogConfig{});
-  ASSERT_EQ(c.js.keypad_dir, 5);
+  ASSERT_EQ(c.js.keypad_dir, 3);
   c.ui.navigation_mode = app::contract::NavigationMode::Select;
   app::prod::process_keypad_events(c.input, c.ui, {{0, false}});
   ASSERT_EQ(c.js.keypad_dir, -1);
@@ -701,12 +675,12 @@ static void play_screen_exposes_chord_key_octave_and_joystick_movement() {
   model = app::prod::model_snapshot(c.input, c.ui);
   ASSERT_STREQ(model.joystick_status, "UP-R");
 
+  c.input.t += app::kToastMs;  // the keys' own confirmation has gone
   c.render();
-  // Octave and inversion share the compact register readout next to the
-  // chord name ("O+1 I:R"), the same one the joystick screens end row 7 with.
-  ASSERT_TRUE(line_contains("G B D"));
-  ASSERT_TRUE(line_contains("G Major"));
-  ASSERT_TRUE(line_contains("O+1 I:R"));
+  // Octave and inversion moved by hand take the place of the note names.
+  ASSERT_TRUE(line_contains("Major"));
+  ASSERT_TRUE(line_contains("Oct +1"));
+  ASSERT_TRUE(line_contains("Root"));
 }
 
 int main() {
@@ -721,7 +695,7 @@ int main() {
   RUN_TEST(play_screen_matches_golden);
   RUN_TEST(play_screen_footer_follows_the_cursor);
   RUN_TEST(play_screen_shows_an_armed_colour);
-  RUN_TEST(play_screen_row0_survives_the_longest_scale_name);
+  RUN_TEST(play_screen_header_survives_the_longest_scale_name);
   RUN_TEST(select_list_screen_matches_golden);
   RUN_TEST(edit_value_screen_matches_golden);
   RUN_TEST(notes_clock_screen_matches_golden);

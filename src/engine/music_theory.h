@@ -96,12 +96,13 @@ size_t find_modal_interchange(const app::Settings& s,
 
 // ---------------------------------------------------------------------------
 // Modulation suggestion: given foreign notes (out-of-scale pitch classes),
-// find the nearest key(s) where those notes become diatonic.
+// find the nearest key(s) where those notes become diatonic. Near means around
+// the circle of fifths: G is next to C, C# is almost as far as a key can be.
 // ---------------------------------------------------------------------------
 struct ModulationSuggestion {
   const char* target_key;  // e.g. "Eb", "G"
   uint8_t covered;         // How many of the foreign notes this key covers
-  uint8_t distance;        // Semitone distance from current key (0-6, folded)
+  uint8_t distance;        // Fifths from the current key, either way (1-6)
 };
 
 // Returns number of suggestions written to out[] (0 if none).

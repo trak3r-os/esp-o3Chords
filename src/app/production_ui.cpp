@@ -7,11 +7,17 @@
 #include "engine/music_theory.h"
 #include "ui/display_names.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace app::prod {
 namespace {
 using P = contract::ParamId;
+
+constexpr uint32_t kLongPressMs = 650;   // `*`, `#`, and the longest tap of `0`
+constexpr uint32_t kRestingMs = 5000;     // of silence, before PLAY shows the keys again
+constexpr uint32_t kTapTimeoutMs = 2000;  // a longer gap starts a new tempo
 
 contract::Config cfg(const InputContext& c) {
   return c.app_state.config();
@@ -51,14 +57,154 @@ void first(const InputContext& c, UiState& u) {
   u.selected_parameter = visible_at(cfg(c), u, 0, id) ? id : P::Velocity;
 }
 
-void mutate(InputContext& c, UiState& u, int8_t delta) {
+void toast(InputContext& c, const char* title, const char* value) {
+  show_toast(c.nav, c.t, title, value);
+}
+
+void toast_key(InputContext& c) {
+  const auto& config = c.app_state.config();
+  char value[24];
+  std::snprintf(value, sizeof(value), "%s %s", config.key_name, config.scale_name);
+  toast(c, "KEY", value);
+}
+
+void toast_tempo(InputContext& c) {
+  char value[16];
+  std::snprintf(value, sizeof(value), "%ld BPM", std::lround(c.app_state.config().bpm));
+  toast(c, "TEMPO", value);
+}
+
+// PLAY prints the value under the cursor in small type. Edits that change how
+// the whole instrument answers are announced as well; EDIT shows its value
+// large already.
+void toast_edit(InputContext& c, P id) {
+  const auto& config = c.app_state.config();
+  char label[24], value[24];
+  switch (id) {
+    case P::Key: toast_key(c); break;
+    case P::JoystickRecipe: toast(c, "PRESET", kPresets[static_cast<size_t>(config.active_preset)].name); break;
+    case P::SoloLatch: toast(c, "LATCH", config.joy_families.solo.latch ? "On" : "Off"); break;
+    case P::ChordLatch: toast(c, "LATCH", config.joy_families.chord.latch ? "On" : "Off"); break;
+    case P::VoiceLeading:
+      if (parameters::format(config, id, label, sizeof(label), value, sizeof(value)))
+        toast(c, "VOICE LEADING", value);
+      break;
+    default: break;
+  }
+}
+
+// Something the joystick latched keeps sounding with the stick at rest.
+bool latch_running(const InputContext& c) { return c.js.latch_active || c.js.drone_active_mask != 0; }
+
+// Plays the chord of a key the way Trigger asks for. An arpeggio or strum
+// rhythm repeats by going round on the beat; only a plain chord needs the main
+// loop to strike it again.
+void strike(InputContext& c, int degree) {
+  const auto& s = c.app_state.settings();
+  const bool repeats = s.play_trigger == PlayTrigger::kRepeat;
+  const bool goes_round = repeats && c.engine.plays_pattern();
+  c.nav.repeat_next_ms = repeats && !goes_round ? c.t + s.note_length_ms : 0;
+  c.engine.trigger_step(static_cast<size_t>(degree - 1), play_trigger_sustains(s.play_trigger) || goes_round
+                            ? engine::TriggerMode::kHeld : engine::TriggerMode::kOneShot);
+}
+
+// The joystick screen shows what is latched and what ends it. Everywhere else
+// the instrument would seem to play by itself, so it is named, with the one
+// way to stop it that works from any screen.
+void toast_latched(InputContext& c) {
+  char title[24];
+  std::snprintf(title, sizeof(title), "%.12s latched", kPresets[static_cast<size_t>(c.app_state.config().active_preset)].name);
+  toast(c, title, "Hold * to stop");
+}
+
+// Something that plays in time has been started, and no beat is arriving for
+// it: the clock is on External with nobody sending, or the master is stopped.
+bool waits_for_clock(const InputContext& c, UiState& u) {
+  constexpr uint32_t kRestartMs = 150;  // a master that starts over pauses for a tick
+  auto& e = c.engine;
+  const auto beat = e.midi_clock().timeline();
+  if (!beat.external || beat.running) u.beat_seen_ms = c.t;
+  if (c.t - u.beat_seen_ms < kRestartMs) return false;
+  return (e.held_active() && (e.held_is_arp() || e.held_is_strum_rhythm())) || e.pulse_active() || e.solo_active();
+}
+
+// Changes made with the keys and the knob act on the chord being held, not
+// only on the next one: it is struck again as it would sound now. A pulse
+// picks the change up on its next hit by itself, a repeating chord on its next
+// strike.
+void revoice_held(InputContext& c) {
+  const auto trigger = c.app_state.settings().play_trigger;
+  if (!c.nav.holding || c.nav.active_degree < 1 || c.engine.pulse_active() || trigger == PlayTrigger::kShot) return;
+  if (trigger == PlayTrigger::kRepeat && !c.engine.plays_pattern() && c.nav.repeat_next_ms != 0) return;
+  strike(c, c.nav.active_degree);
+}
+
+// Settings the engine only reads when a chord starts.
+bool reshapes_chord(P id) {
+  switch (id) {
+    case P::Key: case P::Scale: case P::Voicing: case P::Articulation:
+    case P::ArpPattern: case P::ArpOctaves: case P::StrumRhythm:
+    case P::ChordChannel: return true;  // which silences the old channel
+    default: return false;
+  }
+}
+
+// A commit can add or drop menu rows. Keeps the list position on the selected
+// row, or on its neighbour if the row itself is gone.
+void follow_selection(const InputContext& c, UiState& u) {
+  if (u.navigation_mode == contract::NavigationMode::Play) return;
+  const auto& config = c.app_state.config();
+  size_t n = 0; const auto* d = parameters::all(n); uint8_t params = 0;
+  P nearest = P::Invalid;
+  for (size_t i = 0; i < n; ++i) {
+    if (!parameters::visible(config, d[i].id, u.parameter_filter)) continue;
+    if (d[i].id == u.selected_parameter) { u.select_cursor = params; return; }
+    if (params <= u.select_cursor) nearest = d[i].id;
+    ++params;
+  }
+  if (u.selected_action != contract::ConfirmationAction::None) {
+    for (uint8_t i = 0; i < action_count(u); ++i)
+      if (action_at(u, i) == u.selected_action) u.select_cursor = static_cast<uint8_t>(params + i);
+    return;
+  }
+  if (!params) return;
+  u.select_cursor = std::min<uint8_t>(u.select_cursor, static_cast<uint8_t>(params - 1));
+  u.selected_parameter = nearest;
+  u.navigation_mode = contract::NavigationMode::Select;
+}
+
+void mutate(InputContext& c, UiState& u, int32_t delta) {
   auto value = cfg(c);
+  const auto id = u.selected_parameter;
   const auto preset = value.active_preset;
-  if (!parameters::mutate(value, u.selected_parameter, delta) || !commit_config(c, value)) return;
+  const auto before = parameters::read(value, id).value;
+  const bool listed = parameters::visible(value, id, u.parameter_filter);
+  if (!parameters::mutate(value, id, delta)) return;
+  // Turning on against an end stop is not a change worth a flash write.
+  if (parameters::read(value, id).value == before) return;
+  if (!commit_config(c, value)) return;
   // The encoder always starts on Recipe: a new preset's one-param slot (if
   // any) is a different ParamId than the previous preset's, so land back on
   // Recipe rather than keep pointing at a now-unrelated parameter.
   if (value.active_preset != preset) u.joystick_cursor = 0;
+  u.latch_shown = latch_running(c);  // a preset change ends latches; its own toast says enough
+  if (reshapes_chord(id)) revoice_held(c);
+  if (u.navigation_mode == contract::NavigationMode::Play) toast_edit(c, id);
+  else {
+    u.announce_save = true;
+    if (listed) follow_selection(c, u);
+  }
+}
+
+// A quick turn covers a wide range in a few clicks; a slow one stays exact.
+int32_t turn_amount(const InputContext& c, UiState& u, P id, int8_t delta) {
+  const int8_t dir = delta > 0 ? 1 : -1;
+  if (u.turn_parameter != id || u.turn_dir != dir) u.turn_factor = 1;
+  // Clicks that arrive in one main-loop pass share a timestamp: they belong to
+  // the same movement and keep its speed.
+  else if (c.t != u.turn_ms) u.turn_factor = parameters::turn_factor(id, c.t - u.turn_ms);
+  u.turn_ms = c.t; u.turn_dir = dir; u.turn_parameter = id;
+  return delta * u.turn_factor;
 }
 
 // -- PLAY-screen cursor ------------------------------------------------------
@@ -69,7 +215,8 @@ void mutate(InputContext& c, UiState& u, int8_t delta) {
 // `0` never disturbs the other one's position (UiState::play_cursor,
 // UiState::joystick_cursor).
 
-// Stable encoder order for the play screen's focused-setting footer.
+// Stable encoder order for the play screen's focused-setting footer. The
+// cursor passes over the ones without effect right now (parameters::applies).
 // Octave and inversion remain dedicated performance shortcuts.
 uint8_t play_cursor_ids(P* out) {
   uint8_t n = 0;
@@ -86,6 +233,23 @@ uint8_t play_cursor_ids(P* out) {
   return n;
 }
 
+// The slot in play_cursor_ids() the cursor rests on. Its own slot can lose its
+// effect without the cursor moving (Duration, once Trigger is on Hold); the
+// next one stands in until it matters again.
+uint8_t play_cursor_slot(const contract::Config& config, const UiState& u) {
+  P ids[10];
+  const uint8_t n = play_cursor_ids(ids);
+  uint8_t slot = std::min<uint8_t>(u.play_cursor, static_cast<uint8_t>(n - 1));
+  for (uint8_t i = 0; i < n && !parameters::applies(config, ids[slot]); ++i)
+    slot = static_cast<uint8_t>((slot + 1) % n);
+  return slot;
+}
+
+// The active preset's push-reachable parameter, if it has one that matters now.
+bool joystick_second_param(const contract::Config& config, P& out) {
+  return joystick_push_param(config.active_preset, out) && parameters::applies(config, out);
+}
+
 // The ParamId the PLAY-mode cursor currently points to - what rotating
 // edits and what the renderer knocks out. On a joystick screen this is
 // Recipe or, once joystick_cursor has stepped past it, the active preset's
@@ -95,12 +259,12 @@ uint8_t play_cursor_ids(P* out) {
 P current_cursor_param(const InputContext& c, const UiState& u) {
   if (u.joystick_mode) {
     P one;
-    if (u.joystick_cursor != 0 && joystick_push_param(cfg(c).active_preset, one)) return one;
+    if (u.joystick_cursor != 0 && joystick_second_param(cfg(c), one)) return one;
     return P::JoystickRecipe;
   }
   P ids[10];
-  const uint8_t n = play_cursor_ids(ids);
-  return ids[std::min<uint8_t>(u.play_cursor, static_cast<uint8_t>(n - 1))];
+  play_cursor_ids(ids);
+  return ids[play_cursor_slot(cfg(c), u)];
 }
 
 // Steps the active cursor by +1/-1, wrapping at both ends (BAK on the first
@@ -110,14 +274,19 @@ P current_cursor_param(const InputContext& c, const UiState& u) {
 void cursor_step(InputContext& c, UiState& u, int8_t dir) {
   if (u.joystick_mode) {
     P one;
-    const uint8_t n = joystick_push_param(cfg(c).active_preset, one) ? 2 : 1;
+    const uint8_t n = joystick_second_param(cfg(c), one) ? 2 : 1;
     u.joystick_cursor = static_cast<uint8_t>((static_cast<int>(u.joystick_cursor) + dir + n) % n);
     return;
   }
   P ids[10];
   const uint8_t n = play_cursor_ids(ids);
-  if (!n) return;
-  u.play_cursor = static_cast<uint8_t>((static_cast<int>(u.play_cursor) + dir + n) % n);
+  const auto config = cfg(c);
+  uint8_t slot = play_cursor_slot(config, u);
+  for (uint8_t i = 0; i < n; ++i) {
+    slot = static_cast<uint8_t>((slot + dir + n) % n);
+    if (parameters::applies(config, ids[slot])) break;
+  }
+  u.play_cursor = slot;
 }
 
 // Play -> Select entry. button_menu() (`#`) is the only door, since a push
@@ -135,6 +304,7 @@ const char* chord_quality_name(const std::string& quality) {
   if (quality == "maj7") return "Major 7";
   if (quality == "min7") return "Minor 7";
   if (quality == "dom7") return "Dominant 7";
+  if (quality == "min-maj7") return "Minor-major 7";
   if (quality == "dim") return "Diminished";
   if (quality == "half-dim7") return "Half-dim 7";
   if (quality == "aug") return "Augmented";
@@ -155,6 +325,7 @@ const char* chord_quality_symbol(const std::string& quality) {
   if (quality == "dom9") return "9";
   if (quality == "dom13") return "13";
   if (quality == "half-dim7") return "m7b5";
+  if (quality == "min-maj7") return "mMaj7";
   return quality.c_str();
 }
 
@@ -164,6 +335,7 @@ const char* pad_quality_symbol(const std::string& quality) {
   if (quality == "maj7") return "M7";
   if (quality == "maj9") return "M9";
   if (quality == "maj13") return "M13";
+  if (quality == "min-maj7") return "mM7";
   if (quality == "dim") return "o";
   if (quality == "dim7") return "o7";
   if (quality == "aug") return "+";
@@ -174,7 +346,7 @@ void roman_chord_symbol(uint8_t degree, const std::string& quality,
                         char* out, size_t out_size) {
   engine::roman_symbol(degree, quality, out, out_size);
   const char* suffix = "";
-  if (quality == "maj7" || quality == "min7") suffix = "7";
+  if (quality == "maj7" || quality == "min7" || quality == "min-maj7") suffix = "7";
   else if (quality == "dom7") suffix = "7";
   else if (quality == "half-dim7" || quality == "dim7") suffix = "7";
   else if (quality == "maj9" || quality == "min9" || quality == "dom9") suffix = "9";
@@ -196,14 +368,6 @@ const char* inversion_name(const engine::ChordModifier& modifier) {
   if (modifier.voice_leads()) return "AUTO";
   static constexpr const char* kNames[] = {"ROOT", "1ST", "2ND", "3RD", "4TH", "5TH"};
   return kNames[modifier.manual_inversion() ? std::min<uint8_t>(modifier.inversion_override(), 5) : 0];
-}
-
-// Octave and inversion act on the chord being held, not only on the next
-// one: a sustained chord is re-voiced on the spot so the change is heard.
-void revoice_held(InputContext& c) {
-  if (c.nav.holding && c.nav.active_degree >= 1 &&
-      c.app_state.settings().play_trigger == PlayTrigger::kHold && c.engine.held_active())
-    c.engine.trigger_step(static_cast<size_t>(c.nav.active_degree - 1), engine::TriggerMode::kHeld);
 }
 
 // Keys 8/9 step the inversion by hand. A chord has as many inversions as it
@@ -231,7 +395,25 @@ void change_inversion(InputContext& c, int8_t delta) {
   if (has_auto && next == 0) modifier.reset_inversion();
   else modifier.set_manual_inversion(static_cast<uint8_t>(next - offset));
   revoice_held(c);
-  c.nav.dirty = true;
+  static constexpr const char* kNames[] = {"Root", "1st", "2nd", "3rd", "4th", "5th"};
+  toast(c, "INVERSION", modifier.voice_leads() ? "Auto"
+      : kNames[std::min<uint8_t>(modifier.inversion_override(), 5)]);
+}
+
+// The remembered previous chord moves with the octave, so voice leading
+// continues in the new register instead of pulling the next chord back toward
+// the old one.
+void change_octave(InputContext& c, int8_t delta) {
+  auto& modifier = c.engine.modifier();
+  const int before = modifier.octave_shift();
+  modifier.adjust_octave(delta);
+  const int now = modifier.octave_shift();
+  char value[16];
+  std::snprintf(value, sizeof(value), now ? "%+d%s" : "%d%s", now, now == before ? " (limit)" : "");
+  toast(c, "OCTAVE", value);
+  if (now == before) return;
+  c.engine.shift_prev_chord(static_cast<int8_t>((now - before) * 12));
+  revoice_held(c);
 }
 
 void format_chord_notes(const app::Settings& settings, engine::Engine& engine_instance,
@@ -267,14 +449,149 @@ void format_chord_notes(const app::Settings& settings, engine::Engine& engine_in
 void change_key(InputContext& c, int semitones) {
   auto value = cfg(c);
   value.key = static_cast<uint8_t>(((value.key + semitones) % 12 + 12) % 12);
-  commit_config(c, value);
+  if (!commit_config(c, value)) return;
+  revoice_held(c);
+  toast_key(c);
+}
+
+// -- The 0-layer -------------------------------------------------------------
+
+// The tempo follows (or waits for) a clock from outside: BPM has no say.
+bool tempo_is_external(const InputContext& c) {
+  return c.engine.midi_clock().is_synced() ||
+         c.app_state.config().clock_source == contract::ClockSource::External;
+}
+
+void tap_tempo(InputContext& c, UiState& u) {
+  if (tempo_is_external(c)) { u.tap_count = 0; toast(c, "TEMPO", "Ext clock"); return; }
+  if (u.tap_count && c.t - u.tap_ms[u.tap_count - 1] > kTapTimeoutMs) u.tap_count = 0;
+  if (u.tap_count == u.tap_ms.size()) {
+    std::copy(u.tap_ms.begin() + 1, u.tap_ms.end(), u.tap_ms.begin());
+    --u.tap_count;
+  }
+  u.tap_ms[u.tap_count++] = c.t;
+  const uint32_t span = c.t - u.tap_ms[0];
+  if (!span) { toast(c, "TEMPO", "Tap again"); return; }
+  const auto* bpm = parameters::find(P::Bpm);
+  auto value = cfg(c);
+  value.bpm = static_cast<float>(parameters::clamp(*bpm,
+      static_cast<int32_t>(std::lround(60000.0 * (u.tap_count - 1) / span))));
+  if (value.bpm == c.app_state.config().bpm || commit_config(c, value)) toast_tempo(c);
+}
+
+void turn_tempo(InputContext& c, UiState& u, int8_t delta) {
+  if (tempo_is_external(c)) { toast(c, "TEMPO", "Ext clock"); return; }
+  auto value = cfg(c);
+  parameters::mutate(value, P::Bpm, turn_amount(c, u, P::Bpm, delta));
+  if (value.bpm == c.app_state.config().bpm || commit_config(c, value)) toast_tempo(c);
+}
+
+void layer_key_down(InputContext& c, UiState& u, uint8_t index) {
+  const auto preset = preset_for_key(index);
+  if (preset == PresetId::kCount) {
+    if (index == 15) tap_tempo(c, u);
+    return;
+  }
+  auto value = cfg(c);
+  // Picking the preset that is already active keeps the player's own tuning.
+  if (value.active_preset != preset) {
+    value.active_preset = preset;
+    config::recall_preset(value.joy_families, preset);
+    if (!commit_config(c, value)) return;
+    u.joystick_cursor = 0;
+    u.latch_shown = latch_running(c);
+  }
+  u.joystick_mode = true;
+  toast_edit(c, P::JoystickRecipe);
+}
+
+// Leaving PLAY with 0 still down closes the layer; letting go of 0 later must
+// not switch sides behind the player's back.
+void close_layer(UiState& u) {
+  if (!u.preset_layer) return;
+  u.preset_layer = false;
+  u.zero_used = true;
+}
+
+// Out of every menu, dialog and page, back to PLAY.
+void leave_menus(UiState& u) {
+  u.calibration_open = false; u.calibration_requested = false;
+  u.navigation_mode = contract::NavigationMode::Play;
+  u.confirmation_action = contract::ConfirmationAction::None;
+  u.confirmation_selected = false;
+  u.info_open = false;
+  u.info_page = 0;
+}
+
+void panic_key(InputContext& c, UiState& u) {
+  panic(c);
+  leave_menus(u);
+  close_layer(u);
+  u.latch_shown = false;
+  toast(c, "PANIC", "All notes off");
+}
+
+// Whether the player is making something sound right now.
+bool performing(const InputContext& c) {
+  return c.nav.holding || c.engine.held_active() || c.js.note_active_count != 0 || c.js.drone_active_mask != 0 ||
+      (c.nav.chord_flash_until != 0 && static_cast<int32_t>(c.nav.chord_flash_until - c.t) > 0);
+}
+
+// Once per main-loop pass: what has to be noticed rather than pressed.
+void service_feedback(InputContext& c, UiState& u) {
+  if (performing(c) || c.engine.pulse_active() || c.engine.solo_active()) { u.last_played_ms = c.t; u.played = true; }
+  if (c.nav.toast_until && static_cast<int32_t>(c.t - c.nav.toast_until) >= 0) {
+    c.nav.toast_until = 0;
+    c.nav.dirty = true;  // uncover the screen below
+  }
+  if (c.nav.chord_flash_until && c.engine.held_active() && !c.nav.holding)
+    c.nav.chord_flash_until = c.t + 100;  // a Shot of a pattern lasts as long as it plays
+  if (c.nav.chord_flash_until && static_cast<int32_t>(c.t - c.nav.chord_flash_until) >= 0) {
+    c.nav.chord_flash_until = 0;
+    c.nav.dirty = true;  // a one-shot chord stops being marked as sounding
+  }
+  const float tempo = c.engine.midi_clock().effective_bpm();
+  if (std::fabs(tempo - u.followed_tempo) > 0.75f) u.followed_tempo = static_cast<uint16_t>(std::lround(tempo));
+  if (const bool latched = latch_running(c); latched != u.latch_shown) {
+    u.latch_shown = latched;
+    if (!u.joystick_mode || u.navigation_mode != contract::NavigationMode::Play) {
+      if (latched) toast_latched(c);
+      else toast(c, kPresets[static_cast<size_t>(c.app_state.config().active_preset)].name, "Latch released");
+    }
+  }
+  // Silence where a rhythm was asked for looks like a fault: say what is missing.
+  const bool waiting = waits_for_clock(c, u);
+  if (waiting && !u.clock_wait_shown) {
+    if (c.engine.midi_clock().is_synced()) toast(c, "CLOCK STOPPED", "Waiting for Start");
+    else toast(c, "NO CLOCK", "Waiting for sync");
+  }
+  u.clock_wait_shown = waiting;
+  // Settings are written about a second after the last edit. That is announced
+  // once per visit to the menus, back in PLAY, never over a performance; that
+  // nothing can be written at all is worth interrupting for, once.
+  const bool written = u.save_pending && !c.nav.settings_dirty;
+  u.save_pending = c.nav.settings_dirty;
+  if (written && u.storage_blocked) {
+    u.announce_save = false;
+    if (!u.save_warned) toast(c, "NOT SAVED", "See System menu");
+    u.save_warned = true;
+  } else if (u.announce_save && !c.nav.settings_dirty &&
+             u.navigation_mode == contract::NavigationMode::Play) {
+    u.announce_save = false;
+    toast(c, "SETTINGS", "Saved");
+  }
+  // Something other than this menu's own encoder may have changed the Config.
+  if (u.listed_revision != c.nav.settings_revision) {
+    u.listed_revision = c.nav.settings_revision;
+    if (u.navigation_mode == contract::NavigationMode::Select) follow_selection(c, u);
+  }
 }
 
 void trigger(InputContext& c, int d) {
   auto& s = c.app_state.settings(); c.nav.active_degree = d; c.nav.holding = play_trigger_holds(s.play_trigger);
   if (s.play_trigger == PlayTrigger::kShot) c.nav.chord_flash_until = c.t + 600;
-  if (s.play_trigger == PlayTrigger::kRepeat) c.nav.repeat_next_ms = c.t + s.note_length_ms;
-  c.engine.trigger_step(static_cast<size_t>(d - 1), play_trigger_sustains(s.play_trigger) ? engine::TriggerMode::kHeld : engine::TriggerMode::kOneShot);
+  joystick_before_chord(c, static_cast<size_t>(d - 1));
+  strike(c, d);
   {
     const auto& jf = c.app_state.config().joy_families;
     const auto family = kPresets[static_cast<size_t>(c.app_state.config().active_preset)].family;
@@ -286,7 +603,12 @@ void trigger(InputContext& c, int d) {
 }
 
 void panic(InputContext& c) {
-  joy_all_notes_off(c); c.engine.all_notes_off(); c.engine.release_held(); c.nav.holding = false; c.nav.active_degree = -1; c.nav.repeat_next_ms = 0;
+  // Before the stick's effects: ending a pulse gives a held chord back.
+  c.engine.release_held();
+  joy_all_notes_off(c);
+  joy_rest_controllers(c);
+  c.engine.all_notes_off();
+  c.nav.holding = false; c.nav.active_degree = -1; c.nav.repeat_next_ms = 0; c.nav.chord_flash_until = 0;
   c.engine.clear_prev_chord();  // voice leading starts afresh from the next chord
   const auto& s = c.app_state.settings(); for (uint8_t ch : {s.midi_channel, s.midi_channel_joy}) { c.router.control_change(ch, 123, 0); c.router.control_change(ch, 120, 0); } c.nav.dirty = true;
 }
@@ -300,15 +622,20 @@ static void reset_to_defaults(InputContext& c, UiState& u) {
   if (!commit_config(c, config::factory_defaults())) return;
   u.play_cursor = UiState{}.play_cursor;
   u.joystick_cursor = 0;
+  u.latch_shown = false;
+  u.announce_save = true;
+  u.save_warned = false;
+  toast(c, "DEFAULTS", "Restored");
 }
 
 void begin(UiState& u, InputContext& c) { u = UiState{}; first(c, u); c.nav.dirty = true; }
 
 void encoder_turn(InputContext& c, UiState& u, int8_t delta) {
-  if (u.calibration_open) return;
+  if (u.calibration_open || !delta) return;
+  if (u.preset_layer) { u.zero_used = true; turn_tempo(c, u, delta); return; }
   if (u.info_open) { c.nav.dirty = true; return; }
   if (u.confirmation_action != contract::ConfirmationAction::None) {
-    if (delta) u.confirmation_selected = delta > 0;
+    u.confirmation_selected = delta > 0;
     c.nav.dirty = true;
     return;
   }
@@ -330,14 +657,16 @@ void encoder_turn(InputContext& c, UiState& u, int8_t delta) {
     // cursor may have explored another row in SELECT without entering EDIT.
     const auto explored = u.selected_parameter;
     u.selected_parameter = current_cursor_param(c, u);
-    mutate(c, u, delta);
+    mutate(c, u, turn_amount(c, u, u.selected_parameter, delta));
     u.selected_parameter = explored;
     return;
   }
-  mutate(c, u, delta);
+  mutate(c, u, turn_amount(c, u, u.selected_parameter, delta));
 }
 
 void encoder_click(InputContext& c, UiState& u) {
+  // The cursor is out of sight under the preset map; do not move it blindly.
+  if (u.preset_layer) { u.zero_used = true; return; }
   if (u.calibration_open) {
     if (u.calibration_result == drivers::CalibrationResult::Saved) u.calibration_open = false;
     else if (u.calibration_result != drivers::CalibrationResult::Sampling) u.calibration_requested = true;
@@ -358,10 +687,18 @@ void encoder_click(InputContext& c, UiState& u) {
   else if (u.navigation_mode == contract::NavigationMode::Select) {
     if (u.confirmation_action != contract::ConfirmationAction::None) {
       if (!u.confirmation_selected) { u.confirmation_action = contract::ConfirmationAction::None; c.nav.dirty = true; return; }
-      if (u.confirmation_action == contract::ConfirmationAction::Panic) panic(c);
+      if (u.confirmation_action == contract::ConfirmationAction::Panic) {
+        panic(c);
+        u.latch_shown = false;
+        toast(c, "PANIC", "All notes off");
+      }
       else if (u.confirmation_action == contract::ConfirmationAction::Reset) reset_to_defaults(c, u);
-      else if (u.confirmation_action == contract::ConfirmationAction::Reboot) u.reboot_pending = true;
-      else if (u.confirmation_action == contract::ConfirmationAction::Dfu) u.dfu_reboot_pending = true;
+      else {
+        // The next boot knows nothing of what the stick has bent or holds.
+        panic(c);
+        if (u.confirmation_action == contract::ConfirmationAction::Reboot) u.reboot_pending = true;
+        else if (u.confirmation_action == contract::ConfirmationAction::Dfu) u.dfu_reboot_pending = true;
+      }
       u.confirmation_action = contract::ConfirmationAction::None;
       u.confirmation_selected = false;
       c.nav.dirty = true;
@@ -369,6 +706,7 @@ void encoder_click(InputContext& c, UiState& u) {
     }
     if (u.selected_action == contract::ConfirmationAction::Calibrate) {
       panic(c);
+      u.latch_shown = false;
       u.calibration_open = true;
       u.calibration_requested = false;
       u.calibration_result = drivers::CalibrationResult::Ready;
@@ -389,9 +727,11 @@ void encoder_click(InputContext& c, UiState& u) {
       return;
     }
     const auto* d = parameters::find(u.selected_parameter);
-    if (u.selected_parameter == P::BleEnabled) {
-      mutate(c, u, cfg(c).ble_enabled ? -1 : 1);
-    } else if (d && d->editable && !d->action) { u.navigation_mode = contract::NavigationMode::Edit; }
+    if (d && d->editable && !d->action) {
+      // A row with two values flips in place; EDIT would only add two presses.
+      if (d->max - d->min == 1) mutate(c, u, parameters::read(cfg(c), d->id).value == d->min ? 1 : -1);
+      else u.navigation_mode = contract::NavigationMode::Edit;
+    }
   } else u.navigation_mode = contract::NavigationMode::Select;
   c.nav.dirty = true;
 }
@@ -405,6 +745,7 @@ void encoder_long_click(InputContext& c, UiState& u) { encoder_click(c, u); }
 // shortcut on the 4x4 grid) and must stay a true no-op in Play, so the two
 // callers cannot share one behavior here.
 void back_impl(InputContext& c, UiState& u, bool bak) {
+  if (u.preset_layer) { u.zero_used = true; return; }
   if (u.calibration_open) {
     u.calibration_open = false; u.calibration_requested = false;
     c.nav.dirty = true;
@@ -436,26 +777,17 @@ void button_back(InputContext& c, UiState& u) { back_impl(c, u, false); }
 void button_bak(InputContext& c, UiState& u) { back_impl(c, u, true); }
 
 void button_menu(InputContext& c, UiState& u) {
-  u.calibration_open = false; u.calibration_requested = false;
+  close_layer(u);
   if (u.navigation_mode == contract::NavigationMode::Play) enter_select_from_play(c, u);
-  else {
-    u.navigation_mode = contract::NavigationMode::Play;
-    u.confirmation_action = contract::ConfirmationAction::None;
-    u.confirmation_selected = false;
-    u.info_open = false;
-    u.info_page = 0;
-  }
+  else leave_menus(u);
   c.nav.dirty = true;
 }
 
 void button_system(InputContext& c, UiState& u) {
-  u.calibration_open = false; u.calibration_requested = false;
+  close_layer(u);
+  leave_menus(u);
   u.navigation_mode = contract::NavigationMode::Select;
   u.parameter_filter = contract::ParameterFilter::System;
-  u.confirmation_action = contract::ConfirmationAction::None;
-  u.confirmation_selected = false;
-  u.info_open = false;
-  u.info_page = 0;
   u.select_cursor = 0;
   first(c, u);
   c.nav.dirty = true;
@@ -464,27 +796,52 @@ void button_system(InputContext& c, UiState& u) {
 void keypad_zero(InputContext& c, UiState& u) {
   if (u.navigation_mode != contract::NavigationMode::Play) return;
   u.joystick_mode = !u.joystick_mode;
+  if (!u.joystick_mode && latch_running(c)) toast_latched(c);
   c.nav.dirty = true;
 }
 
 void process_keypad_events(InputContext& c, UiState& u, const std::vector<drivers::KeypadEvent>& events) {
-  auto& s = c.app_state.settings(); static constexpr int8_t joy[16] = {5,6,7,-2,4,-1,0,-2,3,2,1,-2,-2,-2,-2,-2};
+  using contract::NavigationMode;
+  // Keys as stick: a compass round key 5, up where the 2 is. -1 is the centre.
+  static constexpr int8_t joy[16] = {3,2,1,-2, 4,-1,0,-2, 5,6,7,-2, -2,-2,-2,-2};
+  service_feedback(c, u);
   for (const auto& e : events) {
     const uint8_t i = e.index; const bool down = e.pressed;
     if (i >= 16) continue;
+    const uint16_t bit = static_cast<uint16_t>(1u << i);
+    if (!down && (u.layer_keys & bit)) { u.layer_keys &= static_cast<uint16_t>(~bit); continue; }
+    if (i == 13) {
+      if (down) {
+        u.zero_down = true; u.zero_used = false; u.zero_pressed_ms = c.t;
+        u.preset_layer = u.navigation_mode == NavigationMode::Play;
+      } else {
+        // Held for a look at the map and let go: nothing was asked for.
+        const bool tap = u.preset_layer && !u.zero_used && c.t - u.zero_pressed_ms < kLongPressMs;
+        u.zero_down = false; u.preset_layer = false;
+        if (tap) keypad_zero(c, u);
+      }
+      c.nav.dirty = true;
+      continue;
+    }
+    if (u.preset_layer && down) {
+      u.zero_used = true;
+      // One key at a time: a chord held under the layer plus 0 plus a preset
+      // key can read as a fourth, phantom key on a matrix without diodes, and
+      // a phantom `*` or `#` must not turn into a panic or a menu. Alone, `*`
+      // still reaches panic.
+      if (u.layer_keys != 0 || i != 12) {
+        const bool alone = u.layer_keys == 0;
+        u.layer_keys |= bit;
+        if (alone) layer_key_down(c, u, i);
+        continue;
+      }
+    }
     if (i == 12) {
       u.star_down = down;
       if (down) { u.star_pressed_ms = c.t; u.star_long_sent = false; }
       else if (!u.star_long_sent) {
-        if (c.t - u.star_pressed_ms >= 650) {
-          panic(c);
-          u.calibration_open = false; u.calibration_requested = false;
-          u.navigation_mode = contract::NavigationMode::Play;
-          u.confirmation_action = contract::ConfirmationAction::None;
-          u.confirmation_selected = false;
-          u.info_open = false;
-          u.info_page = 0;
-        } else button_back(c, u);
+        if (c.t - u.star_pressed_ms >= kLongPressMs) panic_key(c, u);
+        else button_back(c, u);
       }
       continue;
     }
@@ -492,53 +849,46 @@ void process_keypad_events(InputContext& c, UiState& u, const std::vector<driver
       u.hash_down = down;
       if (down) { u.hash_pressed_ms = c.t; u.hash_long_sent = false; }
       else if (!u.hash_long_sent) {
-        if (c.t - u.hash_pressed_ms >= 650) button_system(c, u);
+        if (c.t - u.hash_pressed_ms >= kLongPressMs) button_system(c, u);
         else button_menu(c, u);
       }
       continue;
     }
-    if (i == 13) { if (down) { u.zero_down = true; u.zero_used = false; } else { u.zero_down = false; if (!u.zero_used) keypad_zero(c, u); } continue; }
-    if (u.calibration_open) continue;
-    // Dedicated performance shortcuts: 8/9 select the previous/next manual
-    // inversion.  They stay reserved even when keypad-as-joystick is enabled.
-    if ((i == 9 || i == 10) && u.navigation_mode == contract::NavigationMode::Play) {
-      if (down) change_inversion(c, i == 9 ? -1 : 1);
+    // The instrument stays playable behind a menu, so an edit can be heard.
+    // Only a question or a page that covers the screen takes the keys away;
+    // releases always get through.
+    const bool playable = !u.calibration_open && !u.info_open &&
+                          u.confirmation_action == contract::ConfirmationAction::None;
+    if (down && !playable) continue;
+    if (c.app_state.config().joystick.keypad_as_joy && joy[i] != -2) {
+      // Rolling from one direction to the next releases the first key last;
+      // that must not recentre the second.
+      if (down ? u.navigation_mode == NavigationMode::Play : joy[i] == c.js.keypad_dir)
+        dispatch_keypad_joy_direction(c, down ? joy[i] : -1);
+      // A chord started before the keys became a joystick still ends here.
+      if (down || c.nav.active_degree != degree(i)) continue;
+    }
+    const int d = degree(i);
+    if (!down) {
+      // Asks what is held, not what Trigger says now: it may have been edited
+      // while the key was down.
+      if (d != -1 && c.nav.holding && c.nav.active_degree == d) {
+        c.engine.release_held(); c.nav.holding = false; c.nav.repeat_next_ms = 0;
+        c.nav.dirty = true;
+      }
       continue;
     }
-    if (c.app_state.config().joystick.keypad_as_joy && joy[i] != -2 &&
-        (u.navigation_mode == contract::NavigationMode::Play || !down)) {
-      dispatch_keypad_joy_direction(c, down ? joy[i] : -1);
-      continue;
-    }
-    if (!down) { const int d = degree(i); if (d != -1 && play_trigger_holds(s.play_trigger) && c.nav.active_degree == d) { c.engine.release_held(); c.nav.holding = false; c.nav.repeat_next_ms = 0; } continue; }
-    if (u.navigation_mode != contract::NavigationMode::Play) continue;
-    if (i == 3 || i == 7) { change_key(c, i == 3 ? ui::key_nav_step(c.nav.key_nav_mode) : -ui::key_nav_step(c.nav.key_nav_mode)); continue; }
-    // C / D: octave up / down. The remembered previous chord moves with it,
-    // so voice leading continues in the new register instead of pulling the
-    // next chord back toward the old one.
-    if (i == 11 || i == 15) {
-      auto& modifier = c.engine.modifier();
-      const int8_t before = modifier.octave_shift();
-      modifier.adjust_octave(i == 11 ? 1 : -1);
-      c.engine.shift_prev_chord(static_cast<int8_t>((modifier.octave_shift() - before) * 12));
-      revoice_held(c);
-      c.nav.dirty = true;
-      continue;
-    }
-    const int d = degree(i); if (d != -1) trigger(c, d);
+    if (i == 3 || i == 7) change_key(c, i == 3 ? ui::key_nav_step(c.nav.key_nav_mode) : -ui::key_nav_step(c.nav.key_nav_mode));
+    else if (i == 11 || i == 15) change_octave(c, i == 11 ? 1 : -1);
+    else if (i == 9 || i == 10) change_inversion(c, i == 9 ? -1 : 1);
+    else if (d != -1) trigger(c, d);
   }
   // Poll even when there are no edges, so holds act before release.
-  if (u.star_down && !u.star_long_sent && c.t - u.star_pressed_ms >= 650) {
+  if (u.star_down && !u.star_long_sent && c.t - u.star_pressed_ms >= kLongPressMs) {
     u.star_long_sent = true;
-    panic(c);
-    u.calibration_open = false; u.calibration_requested = false;
-    u.navigation_mode = contract::NavigationMode::Play;
-    u.confirmation_action = contract::ConfirmationAction::None;
-    u.confirmation_selected = false;
-    u.info_open = false;
-    u.info_page = 0;
+    panic_key(c, u);
   }
-  if (u.hash_down && !u.hash_long_sent && c.t - u.hash_pressed_ms >= 650) {
+  if (u.hash_down && !u.hash_long_sent && c.t - u.hash_pressed_ms >= kLongPressMs) {
     u.hash_long_sent = true;
     button_system(c, u);
   }
@@ -546,9 +896,10 @@ void process_keypad_events(InputContext& c, UiState& u, const std::vector<driver
 
 contract::UiModel model_snapshot(const InputContext& c, const UiState& u) {
   const auto value = cfg(c); contract::NavigationState n{}; n.mode = u.navigation_mode; n.filter = u.parameter_filter; n.parameter = u.navigation_mode == contract::NavigationMode::Play ? current_cursor_param(c, u) : u.selected_parameter;
-  auto m = ui_model::project(value, n, c.app_state.usb_role_state().restart_required()); m.performance_active = c.nav.holding || c.engine.held_active() || c.js.note_active_count != 0;
-  m.performance_active = m.performance_active || c.js.drone_active_mask != 0 ||
-      (c.nav.chord_flash_until != 0 && static_cast<int32_t>(c.nav.chord_flash_until - c.t) > 0);
+  auto m = ui_model::project(value, n, c.app_state.usb_role_state().restart_required());
+  m.performance_active = performing(c);
+  m.resting = !m.performance_active && !c.engine.pulse_active() && !c.engine.solo_active() &&
+      (!u.played || c.t - u.last_played_ms >= kRestingMs);
   m.joystick_mode = u.joystick_mode;
   m.storage_blocked = u.storage_blocked;
   m.info_open = u.info_open;
@@ -618,6 +969,23 @@ contract::UiModel model_snapshot(const InputContext& c, const UiState& u) {
   const int8_t joy_direction = c.js.physical_dir >= 0 ? c.js.physical_dir : c.js.keypad_dir;
   std::snprintf(m.joystick_status, sizeof(m.joystick_status), "%s",
                 joystick_direction_name(joy_direction));
+  m.preset_layer = u.preset_layer;
+  m.toast.active = c.nav.toast_until != 0 && static_cast<int32_t>(c.nav.toast_until - c.t) > 0;
+  std::snprintf(m.toast.title, sizeof(m.toast.title), "%s", c.nav.toast_title);
+  std::snprintf(m.toast.value, sizeof(m.toast.value), "%s", c.nav.toast_text);
+  auto notes = c.engine.active_notes();
+  std::sort(notes.begin(), notes.end());
+  for (uint8_t note : notes) {
+    if (m.sounding_count == m.sounding_notes.size()) break;
+    if (m.sounding_count && m.sounding_notes[m.sounding_count - 1] == note) continue;
+    m.sounding_notes[m.sounding_count++] = note;
+  }
+  const auto clock = c.engine.midi_clock().snapshot();
+  m.tempo = clock.locked && u.followed_tempo ? u.followed_tempo
+          : static_cast<uint16_t>(std::lround(c.engine.midi_clock().effective_bpm()));
+  m.clock_external = tempo_is_external(c);
+  m.beat = static_cast<uint8_t>(clock.position / 24 % 4);
+  m.beat_tick = static_cast<uint8_t>(clock.position % 24);
   if (u.navigation_mode == contract::NavigationMode::Edit) {
     const auto read = parameters::read(value, u.selected_parameter);
     m.feedback.active = read.applicable;
@@ -659,6 +1027,9 @@ contract::UiModel model_snapshot(const InputContext& c, const UiState& u) {
   }
   m.confirmation.action = u.confirmation_action;
   m.confirmation.selected = u.confirmation_selected;
-  auto transport = [](const auto& sink, contract::TransportStatus& out) { out.enabled = sink.is_enabled(); out.connected = sink.is_connected(); out.recovering = sink.transport_state() == contract::TransportState::Recovering; }; transport(c.usb, m.usb); transport(c.ble, m.ble); return m;
+  // The port has one role until the next restart; what counts is who is on it.
+  m.usb = c.app_state.usb_role_state().applied() == midi::UsbRole::Host ? u.usb_host : link_status(c.usb);
+  m.ble = link_status(c.ble);
+  return m;
 }
 }  // namespace app::prod

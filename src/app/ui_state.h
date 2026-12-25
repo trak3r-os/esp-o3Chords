@@ -2,7 +2,9 @@
 
 #include "app/types.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 namespace app {
 
@@ -25,8 +27,9 @@ struct UiNavState {
   bool holding = false;
   ProgressionMode prog_mode = ProgressionMode::kMajor;
   KeyNavMode key_nav_mode = KeyNavMode::kSemitone;
-  uint32_t toast_until = 0;
-  char toast_text[16] = {};          // custom toast message (empty = use default)
+  uint32_t toast_until = 0;          // 0 = nothing showing; see show_toast()
+  char toast_text[24] = {};          // what changed, or its new value
+  char toast_title[24] = {};         // the small line above it
   bool chord_context = true;
   uint32_t chord_flash_until = 0;
   uint32_t repeat_next_ms = 0;      // next auto-retrigger time (REPE mode)
@@ -41,5 +44,18 @@ struct UiNavState {
   // Long-press detection for * key
   uint32_t star_press_ms = 0;          // timestamp when * was pressed down
 };
+
+constexpr uint32_t kToastMs = 900;
+constexpr size_t kToastChars = 18;  // what fits across the card
+
+// A short confirmation over whatever screen is open, for changes that would
+// otherwise leave no trace. The newest one replaces the last; none takes input.
+inline void show_toast(UiNavState& nav, uint32_t now, const char* title, const char* value) {
+  std::snprintf(nav.toast_title, sizeof(nav.toast_title), "%.23s", title);
+  std::snprintf(nav.toast_text, sizeof(nav.toast_text), "%.18s", value);
+  nav.toast_until = now + kToastMs;
+  if (nav.toast_until == 0) nav.toast_until = 1;
+  nav.dirty = true;
+}
 
 }  // namespace app

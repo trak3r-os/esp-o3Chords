@@ -8,15 +8,19 @@ description: Build a pixel-exact mockup sheet for this project's 128x64 monochro
 Produces a page of panel simulations with zoom and page/cell/pixel grid
 overlays, plus a caption per screen listing the draw calls that make it. Not
 sketches: the font bytes, the framebuffer layout and the primitives come from
-the firmware, so a row that would overflow, a glyph the font lacks, or the two
-pixels an inverted row cannot cover all show up here rather than on hardware.
+the firmware, so a label that would overflow or a glyph the font lacks shows up
+here rather than on hardware.
+
+To look at a screen that already exists, `test/build/screen_dump <name>` and
+`test/tools/contact_sheet.py` draw it with the firmware's own code; use this
+skill for screens that do not exist yet.
 
 ## Workflow
 
 **1. Read the real renderer before drawing anything.** Open
-`src/ui/production_render.cpp` and the display driver, and copy the geometry
-you find: which page each element sits on, the character budget per row, which
-helper right-flushes a value. A mockup that invents its layout is worse than
+`src/ui/production_render.cpp`, `src/ui/joystick_screens.cpp` and
+`src/ui/widgets.h`, and copy the geometry you find: which row each element sits
+on, the width it has, which helper right-flushes a value. A mockup that invents its layout is worse than
 no mockup, because it will be believed. Where you deliberately change the
 layout, say so in that screen's `desc`.
 
@@ -33,7 +37,7 @@ const screens = [
     desc: "One or two sentences. HTML allowed. Say what changed and why, and
            name the code it comes from.",
     calls: [                       // [primitive, what it draws]
-      ['pair(0, inv)', 'title row, value flushed right'],
+      ['valueBar(55, selected)', 'what the encoder edits'],
     ],
     draw(o) { /* issue the same calls the firmware would */ },
   },
@@ -72,36 +76,39 @@ Faithful ports, same names and argument order as the C++ where they exist.
 
 | Call | Draws |
 |---|---|
-| `o.drawText(x, page, text, invert)` | 6 px advance per char; out-of-range codepoints become `?`, as in firmware |
-| `o.drawText2x(x, page, text, invert)` | doubled glyphs, **two pages tall**, 12 px per char |
-| `o.hline(x0, x1, y)` / `o.vline(x, y0, y1)` | one-pixel lines |
-| `o.fillRect(x, y, w, h, on)` | filled block; `on: false` clears |
-| `o.fillLine(page, value)` | fills a whole 8 px page row |
+| `o.text(x, y, text, font, ink)` | proportional text at any pixel; returns the next x. Fonts `TINY` (5 px capitals), `BODY` (5x7), `TITLE` (14 px), `HERO` (21 px), the last two smoothed; inks `ON`, `OFF`, `INVERT` |
+| `textWidth(text, font)` / `fontHeight(font)` | measure before placing |
+| `o.rect(x, y, w, h, ink)` / `o.line(x0, y0, x1, y1, ink)` / `o.plot(x, y, ink)` | blocks, lines, one pixel; all clip at the edges |
+| `o.drawText(x, page, text, invert)`, `o.drawText2x`, `o.hline`, `o.vline`, `o.fillRect`, `o.fillLine` | the older page-addressed calls: 6 px cells on 8 px pages |
 
-Helpers ported from `production_render.cpp`, which you should prefer over
-raw calls so the mockup inherits the firmware's own spacing rules:
+Symbols are strings to concatenate: `FLAT`, `SHARP`, `DEGREE`, `TRIANGLE`,
+`HALF_DIM`, `MINOR`, `TO`, `LEFT`, `RIGHT`, `UP`, `DOWN`.
+
+Helpers ported from `widgets.cpp` and `production_render.cpp`, which you should
+prefer over raw calls so the mockup inherits the firmware's own spacing rules:
 
 | Helper | Use |
 |---|---|
-| `pair(o, page, left, right, inv)` | the 21-character row budget: value reserved first, label yields |
-| `center(o, page, text)` | centred text |
-| `spread(o, page, tokens, sel)` | N tokens across the full width, last flush right; `sel` knocks one out (`-1` for none) |
-| `cursorAt(o, page, x, text)` / `cursorRight(o, page, text)` | knock out one token in place, to mark the encoder's cursor |
-| `compass(o, cells, active)` | 3x3 direction rose; `cells` indexed by this codebase's convention `0=E,1=NE,2=N,3=NW,4=W,5=SW,6=S,7=SE`; centre is a dot |
-| `box(o, x0, y0, x1, y1)` / `meter(o, x, y, w, h, frac)` | outline; outline plus proportional fill |
-| `listScreen(o, title, rows, selected)` | a Select list: `n/total` header, 7 visible rows, selection third from top |
-| `valueEditor(o, title, label, value, frac, footL, footR)` | the Edit screen: label, 2x value, range slider, two footer rows |
+| `header(o, title, caption)` | title, small caption on the right, rule underneath |
+| `valueBar(o, y, label, value, selected, width)` | one 9 px row, value reserved first, label yields |
+| `chip(o, x, y, text, style)` | `'plain'`, `'outline'` (armed, latched), `'filled'` (in force) |
+| `textRight` / `textCenter` / `textFit` | aligned or shortened text |
+| `chord(o, x, y, symbol, size)` / `chordFit(o, x, baseline, maxWidth, symbol, largest)` | chord symbols with a large root and real accidentals |
+| `piano(o, y, notes)` | mini keyboard with a marker over each MIDI note |
+| `stick(o, cx, cy, direction)` / `dial(o, cx, labels, {active, outlined, thumb})` | the stick and its eight outcomes; directions `0=E,1=NE,2=N,3=NW,4=W,5=SW,6=S,7=SE` |
+| `panel` / `frame` / `circle` / `disc` / `dottedH` / `dottedV` / `levelBar` / `scrollbar` | shapes and gauges |
+| `menuScreen(o, title, section, rows, selected)` | a menu: six rows, selection third from the top |
+| `numberScreen(o, title, section, value, unit, min, max)` / `choiceScreen(o, title, section, before, value, after, index, count)` | the two edit screens |
 
 ## Rules that keep it honest
 
-- **A text row is 21 characters** (126 of 128 px). `pair()` enforces the
-  budget; if you place text by hand, check `x + len * 6 <= 128`.
-- **`drawText2x` costs two pages.** Do not draw anything else on the second.
-- **An inverted row leaves 2 px lit at the right edge** — `fillLine` covers
-  128 px, 21 characters cover 126. That artefact is correct; do not hide it.
+- **Text is proportional; measure it.** Check `x + textWidth(text, font) <= 128`
+  with the longest real value. Around 21 characters of `BODY` fill a row.
+- **One filled bar or chip per idea.** Filled means the encoder holds it or it
+  is in force, outlined means armed or latched, everything else stays plain.
+- **Header text sits at y 0, the body starts at y 10, footer text at y 56.**
 - **Only glyphs in the table exist.** Anything else renders `?`. Check the
-  bounds the build reports before using a symbol; box drawing and arrows are
-  primitives (`hline`/`vline`/`fillRect`), not characters.
+  bounds the build reports before using a symbol. `TINY` has capitals only.
 - **Show the panel at rest.** A screen whose information only appears while a
   control is held is the failure mode these mockups exist to catch.
 - Where a value is unknown, use a plausible real one and never `lorem`

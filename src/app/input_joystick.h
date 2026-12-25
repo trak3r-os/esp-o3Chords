@@ -34,6 +34,28 @@ struct JoystickPreview {
   // otherwise. The current position within it is ctx.js.walk_index % 8,
   // read directly by the renderer rather than duplicated here.
   char walk[8][12] = {};
+
+  // The presets that move the music by themselves (Harp, Morph, Pulse, Solo)
+  // draw from these instead of a compass of names.
+  bool latched = false;    // keeps going with the stick released
+  int8_t active_dir = -1;  // direction in force: under the stick, or latched
+  // Harp: MIDI notes of the strings, low to high; bit i of `harp_ringing` is
+  // set while string i sounds; the cursor is the string under the stick.
+  uint8_t harp_notes[12] = {};
+  uint8_t harp_count = 0;
+  uint16_t harp_ringing = 0;
+  int8_t harp_cursor = -1;
+  // Morph: the held chord as written, and what it sounds as now.
+  char morph_from[12] = {};
+  char morph_to[12] = {};
+  // Pulse: engine::pulse_pattern(active_dir) is the rhythm; this is the tick
+  // inside it.
+  uint8_t pulse_tick = 0;
+  // Solo: the last notes, oldest first, 0 for a rest.
+  uint8_t solo_trail[24] = {};
+  uint8_t solo_trail_count = 0;
+  char solo_style[8] = {};
+  char solo_speed[8] = {};
 };
 
 // Read-only projection of the same note maps used by the gesture handlers.
@@ -49,6 +71,10 @@ void process_joystick(InputContext& ctx, drivers::JoystickAnalog& joystick,
                       const drivers::JoystickAnalogConfig& joy_cfg);
 
 void service_joystick_ticks(InputContext& ctx, uint16_t clock_ticks);
+
+// Call before a chord key strikes the chord of `step_index`, so a chord effect
+// in force (Morph) is the right one for that chord from its first note.
+void joystick_before_chord(InputContext& ctx, size_t step_index);
 
 // Dispatch a keypad-originated direction as if it came from the joystick.
 // Used when keypad_as_joy is enabled on the Soloist screen.

@@ -11,6 +11,13 @@ namespace drivers {
 
 static adc_oneshot_unit_handle_t adc_handle = nullptr;
 
+// The centre must leave every direction enough travel to pass the outer
+// threshold; a stick held off-centre during calibration would otherwise be
+// "saved" with one side permanently dead.
+static bool usable_centre(uint16_t centre, const JoystickAnalogConfig& config) {
+  const int reach = static_cast<int>(config.threshold_outer) + 160;  // + the widest neutral zone
+  return centre >= reach && centre <= 4095 - reach;
+}
 
 bool JoystickAnalog::begin(const JoystickAnalogConfig& config) {
   ready_ = false;
@@ -64,7 +71,7 @@ bool JoystickAnalog::begin(const JoystickAnalogConfig& config) {
     uint16_t data[4] = {};
     size_t size = sizeof(data);
     if (nvs_get_blob(handle, "center_v1", data, &size) == ESP_OK && size == sizeof(data) && data[0] == 1 &&
-        data[1] >= 512 && data[1] <= 3583 && data[2] >= 512 && data[2] <= 3583 && data[3] >= 24 && data[3] <= 160) {
+        usable_centre(data[1], config_) && usable_centre(data[2], config_) && data[3] >= 24 && data[3] <= 160) {
       config_.x_center = data[1]; config_.y_center = data[2]; neutral_zone_ = data[3];
     }
     nvs_close(handle);
@@ -76,14 +83,21 @@ bool JoystickAnalog::begin(const JoystickAnalogConfig& config) {
 
 bool JoystickAnalog::read_raw(int& x, int& y) {
   if (!ready_ || !adc_handle) return false;
-  int sx = 0, sy = 0;
+  // The mean of the middle two of four: the ESP32's ADC now and then returns
+  // one wild sample, which a plain mean lets through at a quarter of its size.
+  int sum[2] = {}, low[2] = {4095, 4095}, high[2] = {};
   for (int i = 0; i < 4; ++i) {
-    int rx, ry;
-    if (adc_oneshot_read(adc_handle, config_.adc_channel_x, &rx) != ESP_OK ||
-        adc_oneshot_read(adc_handle, config_.adc_channel_y, &ry) != ESP_OK) return false;
-    sx += rx; sy += ry;
+    int sample[2];
+    if (adc_oneshot_read(adc_handle, config_.adc_channel_x, &sample[0]) != ESP_OK ||
+        adc_oneshot_read(adc_handle, config_.adc_channel_y, &sample[1]) != ESP_OK) return false;
+    for (int axis = 0; axis < 2; ++axis) {
+      sum[axis] += sample[axis];
+      low[axis] = std::min(low[axis], sample[axis]);
+      high[axis] = std::max(high[axis], sample[axis]);
+    }
   }
-  x = sx / 4; y = sy / 4;
+  x = (sum[0] - low[0] - high[0]) / 2;
+  y = (sum[1] - low[1] - high[1]) / 2;
   return true;
 }
 
@@ -95,7 +109,16 @@ void JoystickAnalog::get_xy(int16_t& x, int16_t& y) {
     last_sample_ms_ = now;
     if (read_raw(rx, ry)) {
       if (!filter_valid_) { filtered_x_ = rx * 256; filtered_y_ = ry * 256; }
-      else { filtered_x_ += (rx * 256 - filtered_x_) / 4; filtered_y_ += (ry * 256 - filtered_y_) / 4; }
+      else {
+        // Smooth at rest and in slow moves; a flick is followed at once.
+        constexpr int32_t kFlick = 120 * 256;
+        const auto follow = [](int32_t& filtered, int32_t target) {
+          const int32_t error = target - filtered;
+          filtered += std::abs(error) > kFlick ? error * 3 / 4 : error / 4;
+        };
+        follow(filtered_x_, rx * 256);
+        follow(filtered_y_, ry * 256);
+      }
       filter_valid_ = true;
     }
   }
@@ -138,12 +161,7 @@ CalibrationResult JoystickAnalog::poll_calibration(uint8_t& progress) {
   if (samples_ < 20) return CalibrationResult::Error;
   const uint16_t x = sum_x_ / samples_, y = sum_y_ / samples_;
   const int span = std::max(max_x_ - min_x_, max_y_ - min_y_);
-  // The centre must leave every direction enough travel to pass the outer
-  // threshold; a stick held off-centre during calibration would otherwise be
-  // "saved" with one side permanently dead.
-  const int reach = static_cast<int>(config_.threshold_outer) + 160;  // + the widest neutral zone
-  const auto centred = [reach](uint16_t v) { return v >= reach && v <= 4095 - reach; };
-  if (span > 120 || !centred(x) || !centred(y)) return CalibrationResult::Unstable;
+  if (span > 120 || !usable_centre(x, config_) || !usable_centre(y, config_)) return CalibrationResult::Unstable;
   const uint16_t zone = static_cast<uint16_t>(std::clamp(span + 24, 32, 160));
   nvs_handle_t handle;
   if (nvs_open("joy_cal", NVS_READWRITE, &handle) != ESP_OK) return CalibrationResult::Error;
@@ -155,7 +173,7 @@ CalibrationResult JoystickAnalog::poll_calibration(uint8_t& progress) {
   config_.x_center = x; config_.y_center = y; neutral_zone_ = zone;
   filter_valid_ = false;
   last_direction_ = 255;
-  last_change_ms_ = now;
+  engaged_ = false;
   return CalibrationResult::Saved;
 }
 
@@ -163,15 +181,7 @@ int8_t JoystickAnalog::read_direction() {
   int16_t x, y;
   get_xy(x, y);
 
-  // Calculate distance from center
-  float distance = sqrtf(x * x + y * y);
-
-  // Check if within deadzone
-  if (distance < config_.deadzone) {
-    last_direction_ = 255;  // Center position
-    engaged_ = false;
-    return -1;
-  }
+  const float distance = sqrtf(static_cast<float>(x) * x + static_cast<float>(y) * y);
 
   // A direction engages at the outer threshold and lets go a little inside
   // it. With one threshold, a stick resting right on it flickered between a
@@ -179,8 +189,10 @@ int8_t JoystickAnalog::read_direction() {
   const float threshold = engaged_ ? config_.threshold_outer * 0.8f : config_.threshold_outer;
   if (distance < threshold) {
     engaged_ = false;
+    last_direction_ = 255;
     return -1;
   }
+  const bool fresh = !engaged_;
   engaged_ = true;
 
   // Calculate angle (0-360 degrees)
@@ -200,24 +212,34 @@ int8_t JoystickAnalog::read_direction() {
   // Direction 5: SOUTHWEST  = 225°
   // Direction 6: DOWN (S)   = 270°
   // Direction 7: SOUTHEAST  = 315°
-  int8_t direction = (int8_t)((angle_deg + 22.5f) / 45.0f) % 8;
+  const auto direction = static_cast<uint8_t>(static_cast<int>((angle_deg + 22.5f) / 45.0f) % 8);
 
-  // Debouncing: only change direction if enough time has passed
-  constexpr uint32_t kDebounceMs = 200;
-  uint32_t now_ms = esp_timer_get_time() / 1000;
-
-  if (direction != last_direction_) {
-    if (now_ms - last_change_ms_ >= kDebounceMs) {
-      last_direction_ = direction;
-      last_change_ms_ = now_ms;
-      return direction;
-    } else {
-      // Not enough time passed, return previous direction
-      return last_direction_ == 255 ? -1 : last_direction_;
-    }
+  // Out of the centre a direction counts at once. From there on the stick has
+  // to turn clearly past the edge of its sector and stay there for a moment, so
+  // resting between two directions does not alternate them and rolling across a
+  // sector does not play it.
+  constexpr float kEdgeDegrees = 6.0f;
+  constexpr uint32_t kSettleMs = 25;
+  if (fresh) {
+    last_direction_ = direction;
+    candidate_ = 255;
+    return static_cast<int8_t>(direction);
   }
-
-  return direction;
+  float off_axis = std::fabs(angle_deg - last_direction_ * 45.0f);
+  if (off_axis > 180.0f) off_axis = 360.0f - off_axis;
+  if (direction == last_direction_ || off_axis < 22.5f + kEdgeDegrees) {
+    candidate_ = 255;
+    return static_cast<int8_t>(last_direction_);
+  }
+  const uint32_t now_ms = esp_timer_get_time() / 1000;
+  if (candidate_ != direction) {
+    candidate_ = direction;
+    candidate_since_ms_ = now_ms;
+  } else if (now_ms - candidate_since_ms_ >= kSettleMs) {
+    last_direction_ = direction;
+    candidate_ = 255;
+  }
+  return static_cast<int8_t>(last_direction_);
 }
 
 bool JoystickAnalog::read_button() {

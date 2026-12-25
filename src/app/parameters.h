@@ -34,7 +34,13 @@ contract::Command set_command(const Descriptor& descriptor, int32_t value);
 ReadResult read(const contract::Config& config, contract::ParamId id);
 bool visible(const contract::Config& config, contract::ParamId id,
              contract::ParameterFilter filter, bool advanced = false);
+// False for a value nothing would use right now (Arp rate while Style is
+// Chord): the menus and the PLAY cursor pass over it.
+bool applies(const contract::Config& config, contract::ParamId id);
 bool mutate(contract::Config& config, contract::ParamId id, int32_t delta);
+// How many steps one encoder click is worth when it follows the last one by
+// `dt_ms`. Numbers with a long way to go speed up; lists of names never do.
+int32_t turn_factor(contract::ParamId id, uint32_t dt_ms);
 bool format(const contract::Config& config, contract::ParamId id,
             char* label, size_t label_len, char* value, size_t value_len);
 

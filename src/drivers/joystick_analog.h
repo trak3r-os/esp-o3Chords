@@ -18,7 +18,6 @@ struct JoystickAnalogConfig {
   // ADC calibration
   uint16_t x_center = 2048;   // 12-bit center (0-4095)
   uint16_t y_center = 2048;
-  uint16_t deadzone = 400;    // Deadzone radius
 
   // Direction thresholds
   uint16_t threshold_outer = 1200;  // Minimum distance from center for direction
@@ -72,7 +71,8 @@ class JoystickAnalog {
   int min_x_ = 4095, max_x_ = 0, min_y_ = 4095, max_y_ = 0;
   uint8_t last_direction_ = 255;
   bool engaged_ = false;  // past the outer threshold; released a little inside it
-  uint32_t last_change_ms_ = 0;
+  uint8_t candidate_ = 255;  // a neighbouring direction that has to settle first
+  uint32_t candidate_since_ms_ = 0;
 };
 
 }  // namespace drivers

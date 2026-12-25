@@ -37,6 +37,7 @@ void scale_steps_for_name(const char* scale_name, const int8_t** out_steps, size
   static constexpr int8_t kHarmonicMinor[] = {0, 2, 3, 5, 7, 8, 11};
   static constexpr int8_t kDorian[] = {0, 2, 3, 5, 7, 9, 10};
   static constexpr int8_t kMixolydian[] = {0, 2, 4, 5, 7, 9, 10};
+  static constexpr int8_t kMinorBlues[] = {0, 3, 5, 6, 7, 10};
   static constexpr int8_t kSus2[] = {0, 2, 4, 5, 7, 9, 11};
   static constexpr int8_t kSevenths[] = {0, 2, 4, 5, 7, 9, 11};
 
@@ -53,6 +54,9 @@ void scale_steps_for_name(const char* scale_name, const int8_t** out_steps, size
   }
   if (std::strcmp(scale_name, "Mixolydian") == 0) {
     *out_steps = kMixolydian; *out_len = 7; return;
+  }
+  if (std::strcmp(scale_name, "Minor Blues") == 0) {
+    *out_steps = kMinorBlues; *out_len = 6; return;
   }
   if (std::strcmp(scale_name, "sus2") == 0 || std::strcmp(scale_name, "Sus2") == 0) {
     *out_steps = kSus2; *out_len = 7; return;
@@ -195,7 +199,8 @@ void nashville_symbol(uint8_t degree, const std::string& quality, char* out, siz
   if (quality_is_dim(quality))       suffix = "dim";
   else if (quality_is_aug(quality))  suffix = "+";
   else if (quality_is_minor(quality)) {
-    if (quality.find("7") != std::string::npos)  suffix = "m7";
+    if (quality == "min-maj7")  suffix = "mM7";
+    else if (quality.find("7") != std::string::npos)  suffix = "m7";
     else if (quality.find("9") != std::string::npos)  suffix = "m9";
     else if (quality.find("11") != std::string::npos) suffix = "m11";
     else if (quality.find("6") != std::string::npos)  suffix = "m6";
@@ -417,11 +422,9 @@ size_t suggest_modulation(const app::Settings& s,
     }
     if (covered == 0) continue;
 
-    int raw_dist = std::abs(root - current_key);
-    if (raw_dist > 6) raw_dist = 12 - raw_dist;  // Fold to 0-6.
-
+    const int fifths = (root - current_key + 12) * 7 % 12;
     candidates[nc++] = {key_str_from_offset(root), covered,
-                        static_cast<uint8_t>(raw_dist)};
+                        static_cast<uint8_t>(std::min(fifths, 12 - fifths))};
   }
 
   // Sort by covered descending, then distance ascending.

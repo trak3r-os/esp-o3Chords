@@ -10,10 +10,11 @@
 [![MIDI: USB + BLE](https://img.shields.io/badge/MIDI-USB%20%2B%20BLE-8A2BE2.svg)](docs/manual.md#connecting)
 
 **A pocket chord instrument for the ESP32-S3.** Press a numbered key to play a
-diatonic chord, shape it with a joystick, and edit settings on a 128×64 OLED
-with a rotary encoder. It has no synth of its own: everything goes out as
-standard MIDI over USB and Bluetooth LE at the same time, so it plays any DAW,
-soft synth or hardware module.
+chord of the current key. Push the joystick to change that chord while it
+sounds, to play it in a rhythm, or to improvise a melody over it. A 128×64 OLED
+shows what is going on. The device has no synth of its own: everything goes out
+as standard MIDI over USB and Bluetooth LE at the same time, so it plays any
+DAW, soft synth or hardware module.
 
 ```
  ┌───────────┐                                      ┌──────────────┐
@@ -21,7 +22,7 @@ soft synth or hardware module.
  └───────────┘  │   ┌────────────────────────┐  │   │ (TinyUSB)    │
  ┌───────────┐  ├──▶│ Engine                 │  │   └──────────────┘
  │ Joystick  │──┤   │  chords · voice leading│──┤
- └───────────┘  │   │  strum · arp · clock   │  │   ┌──────────────┐
+ └───────────┘  │   │  arp · pulse · solo    │  │   ┌──────────────┐
  ┌───────────┐  │   └────────────────────────┘  └──▶│ BLE MIDI     │
  │ Encoder + │──┘               │                   │ (NimBLE)     │
  │ CON / BAK │                  ▼                   └──────────────┘
@@ -30,9 +31,11 @@ soft synth or hardware module.
                         └──────────────┘
 ```
 
-| Play | Joystick (Bass preset) | Parameter list |
+| Play a chord | Morph it | Let it improvise |
 |:---:|:---:|:---:|
-| ![Play screen](docs/images/play_screen.png) | ![Joystick screen](docs/images/notes_clock_screen.png) | ![Select screen](docs/images/select_list_screen.png) |
+| ![Play screen: the chord Cmaj7, its degree, its notes and a piano keyboard](docs/images/ui_play_chord.png) | ![Morph screen: C turned into Cmaj7 by pushing the stick up](docs/images/ui_morph.png) | ![Solo screen: the improvised melody drawn as a line](docs/images/ui_solo.png) |
+| **Play it in rhythm** | **Choose a preset** | **Change settings** |
+| ![Pulse screen: the 3-3-2 rhythm on the dial and its hits below](docs/images/ui_pulse.png) | ![The twelve presets laid out like the keypad](docs/images/ui_layer.png) | ![The Chords menu](docs/images/select_list_screen.png) |
 
 <sub>Rendered from the firmware's own framebuffer by the native test suite
 (`test/tools/golden_to_png.py`).</sub>
@@ -43,15 +46,18 @@ soft synth or hardware module.
 
 | Area | What you get |
 |------|--------------|
-| **Chords** | Seven diatonic degrees in any of 12 keys, 22 scale and genre modes (Major, Dorian, Jazz, Neo Soul, Bossa Nova, Flamenco…) |
-| **Voice leading** | Off, Smooth or Common: the device picks inversions so chords move as little as possible, always inside the octave you chose |
-| **Voicings** | Close, Default, Drop 2, Drop 3, Open, Shell, Rootless and Guitar spreads; inversions automatic or set by hand |
-| **Performance** | Chord, strum or arpeggio (7 patterns, up to 4 octaves); Shot, Hold or Repeat trigger; roll, swing and humanize |
-| **Joystick** | Eight presets in three families: play notes (Lead, Bass, Drone), change the next chord (Colors, Discover, Voicings), or send continuous control (Bend, Macro) |
-| **Clock** | Internal tempo (20–300 BPM) or external MIDI clock over USB or BLE |
-| **MIDI** | USB MIDI device and BLE MIDI at once; USB host mode for MIDI input |
-| **Interface** | OLED with three-level navigation (Play → Select → Edit), rotary encoder, CON and BAK buttons |
-| **Persistence** | Settings saved to flash one second after the last edit; BLE pairings survive reboots |
+| **Chords** | Seven chords on seven keys, in any key. 22 scales: seven modes and fifteen styles such as Jazz, Neo Soul, Bossa Nova and Flamenco |
+| **Voice leading** | Off, Smooth or Common: picks inversions so that the notes move little, inside the octave you chose |
+| **Voicings** | Close, Default, Drop 2, Drop 3, Open, Shell, Rootless and Guitar. Inversions by hand on two keys |
+| **Playing** | Chord, strum (with four rhythms) or arpeggio (seven patterns, up to four octaves). Shot, Hold or Repeat. Roll, swing, humanize, accent |
+| **Joystick: melody** | **Lead** walks a scale, **Solo** improvises in four styles while you steer, **Harp** strums strings tuned to the chord, **Bass** plays eight low notes |
+| **Joystick: chords** | **Morph** changes the held chord, **Pulse** plays it in eight rhythms, **Colors** and **Discover** set the type of the next chords, **Voicings** spreads them |
+| **Joystick: texture** | **Drone** holds chords, **Bend** bends to chord tones and adds vibrato, **Macro** sends two controllers |
+| **Fast access** | Hold **0** for all twelve presets, tap tempo and BPM. Menus stay playable |
+| **Clock** | Own tempo (20–300 BPM) or MIDI clock over USB or BLE |
+| **MIDI** | USB device and BLE at once. USB host mode for a keyboard or synthesizer |
+| **Screen** | A picture for every preset, a circle of fifths with ideas for key changes, a piano with the sounding notes |
+| **Memory** | Settings save themselves, at a moment when nothing sounds |
 
 ---
 
@@ -65,10 +71,14 @@ soft synth or hardware module.
    ```
 3. **Connect.** Plug in USB-C, or pair **o3Chords** over Bluetooth. Select it as
    a MIDI input in your DAW and arm a track on channel 1.
-4. **Play.** Keys **1–7** play chord degrees I–VII in C major. **A**/**B**
-   change key, **C**/**D** change octave, **#** opens the settings.
+4. **Play.** Keys **1–7** play the chords of C major. Hold one and push the
+   stick: the **Solo** preset improvises over it. Hold **0** and press **4** for
+   Morph, and the stick changes the chord instead. **A**/**B** change
+   the key, **C**/**D** the octave, **#** opens the menu. Hold **\*** to silence
+   everything.
 
-The [user manual](docs/manual.md) covers everything else.
+The [user manual](docs/manual.md) starts with a five-minute tour and covers
+everything else.
 
 ---
 
@@ -79,7 +89,7 @@ The [user manual](docs/manual.md) covers everything else.
 | MCU | ESP32-S3 DevKitC-1 |
 | Display | SSD1315 128×64 OLED, I²C address 0x3C |
 | Keypad | 4×4 matrix, 16 keys |
-| Joystick | Two-axis analog stick (the push switch is not used) |
+| Joystick | Two-axis analog stick. A push switch is not needed: the encoder does its job |
 | Encoder | Rotary encoder with push switch |
 | Buttons | Two momentary buttons: CON (confirm) and BAK (back) |
 
@@ -96,6 +106,10 @@ Pin map, from [`src/config/pins.h`](src/config/pins.h):
 | BAK button | 14 |
 
 > Power everything from 3.3 V. ESP32-S3 GPIOs are not 5 V tolerant.
+
+> **Display offset.** `src/main.cpp` sets `col_offset = 2`, which suits SH1106
+> modules (1.3"). If the picture on your SSD1306 or SSD1315 module (0.96") is
+> shifted by two pixels, set it to 0.
 
 A printable enclosure (CadQuery source and STL exports) is in
 [`enclosure/`](enclosure/): a base with a USB-C opening, a left lid for the
@@ -128,14 +142,18 @@ o3Chords: other boards can enumerate as serial devices too.
 Every push builds the firmware in CI; the binaries are attached to each run of
 the **Firmware build** workflow.
 
+Updating a device that already works? Read its flash first, so that you can go
+back: the [hardware checklist](docs/hardware-checklist.md) has the command and
+the order in which to check everything.
+
 ---
 
 ## Native tests
 
 The core of the firmware (engine, configuration, navigation, joystick logic and
-the OLED renderer) builds and runs on the host. Hardware-facing code is
-replaced by stubs, so the USB and BLE transports, the joystick ADC, the encoder
-and the OLED panel itself are verified on the device.
+the OLED renderer) builds and runs on the host. The keypad, encoder, joystick
+and display drivers run there against simulated hardware. USB, BLE and the feel
+of the controls have to be checked on the device.
 
 ```bash
 ./test/run_tests.sh                    # configure, build and run every suite
@@ -146,7 +164,7 @@ cmake --build test/build -j
 ctest --test-dir test/build --output-on-failure
 ```
 
-41 suites, about 680 tests. Screens are pinned pixel-for-pixel by golden
+52 suites, about 1,000 tests. Screens are pinned pixel-for-pixel by golden
 snapshots in [`test/golden/`](test/golden/).
 
 `test/build/screen_dump` renders the real OLED screens in the terminal:
@@ -157,6 +175,7 @@ cd test/build
 ./screen_dump play_idle     # print a screen's pixels
 ./screen_dump play_idle --calls  # list its draw calls instead
 ./screen_dump --voicing     # notes a few progressions sound in each voice-leading mode
+python3 ../tools/contact_sheet.py sheet.png   # every screen on one picture (needs Pillow)
 ```
 
 ---
@@ -165,10 +184,11 @@ cd test/build
 
 | Document | Content |
 |----------|---------|
-| [User manual](docs/manual.md) | Keypad, screens, joystick, voice leading, system menu, connecting, troubleshooting |
-| [Joystick reference](docs/joystick-modes.md) | The eight presets, their families and parameters |
-| [Parameter reference](docs/parameters.md) | Every setting: range, menu, effect |
-| [Architecture](docs/architecture.md) | Data flow, state ownership, engine, MIDI and persistence |
+| [User manual](docs/manual.md) | Five-minute tour, key map, screens, clock, MIDI, saving, calibration, troubleshooting |
+| [Joystick reference](docs/joystick-modes.md) | The twelve presets: what each direction does, and something to try |
+| [Parameter reference](docs/parameters.md) | Every setting in menu order: range, factory value, effect |
+| [Architecture](docs/architecture.md) | Main loop, state, live engine, MIDI, stored format, how to add presets |
+| [Hardware checklist](docs/hardware-checklist.md) | First flash of a new firmware: backup, thirteen steps, what to expect |
 | [Enclosure](enclosure/README.md) | 3D-printable case |
 
 ---
@@ -180,15 +200,16 @@ src/
 ├── main.cpp          hardware init and main loop
 ├── config/pins.h     GPIO map
 ├── drivers/          I²C, OLED, keypad, joystick, encoder, buttons, NVS storage
-├── engine/           chords, voice leading, arpeggiator, performer, MIDI scheduler, clock
-├── midi/             router → USB device, USB host and BLE sinks
-├── app/              configuration, navigation, keypad and joystick handling
-└── ui/               OLED renderer and display names
+├── engine/           chords, voice leading, arpeggio, rhythms, improviser, scheduler, clock
+├── midi/             router → USB device, USB host and BLE, with recovery after a lost link
+├── app/              configuration, navigation, keypad, joystick presets
+└── ui/               OLED renderer, joystick screens, widgets
 test/
 ├── unit/             one suite per file
 ├── stubs/            host stand-ins for ESP-IDF, FreeRTOS and NimBLE
+├── stubs_hw/         simulated GPIO, ADC and I²C for the driver tests
 ├── golden/           reference framebuffers
-└── tools/            screen_dump
+└── tools/            simulated instrument, screen_dump, contact_sheet, golden_to_png
 components/           vendored TinyUSB and esp_tinyusb
 enclosure/            CadQuery model and STL exports
 ```
@@ -197,10 +218,11 @@ enclosure/            CadQuery model and STL exports
 
 ## Status
 
-The firmware builds and the native suite is green on every push. The USB, BLE,
-encoder and joystick drivers can only be exercised on real hardware; if
+CI builds the firmware and runs the native suite on every push. USB, BLE, the
+panel and the feel of the stick can only be checked on real hardware; if
 something misbehaves, start with the manual's
-[troubleshooting](docs/manual.md#troubleshooting) table and the serial log.
+[troubleshooting](docs/manual.md#troubleshooting) table and the serial log. For
+a systematic check use the [hardware checklist](docs/hardware-checklist.md).
 
 ---
 

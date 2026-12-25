@@ -340,6 +340,55 @@ static void test_overflow_rejects_whole_batch_and_silences() {
   ASSERT_FALSE(sink.has("on", 0, 65));
 }
 
+// A strike (harp string, arpeggio step, solo note) brings its own note-off, so
+// refusing it whole hurts nothing that sounds already, whoever plays it.
+static void test_overflow_by_one_source_leaves_the_others_sounding() {
+  midi::Router router; CaptureSink sink; router.register_sink(&sink);
+  engine::MidiScheduler sched; sched.start(&router, 0);
+  g_test_time_us = 0;
+  ASSERT_TRUE(sched.schedule(make_on(0, 60)));  // source 1, held
+  engine::ScheduledEvent pending[126];
+  for (auto& e : pending) { e = make_pb(100, 100); e.source = 4; }
+  ASSERT_TRUE(sched.schedule_batch(pending, 126));
+
+  engine::ScheduledEvent strike[] = {make_on(50, 72), make_on(50, 76), make_off(200, 72)};
+  for (auto& e : strike) { e.source = 3; e.strike = 1; }
+  ASSERT_FALSE(sched.schedule_batch(strike, 3));
+  engine::ScheduledEvent plain[] = {make_on(50, 74), make_off(150, 74), make_off(200, 74)};
+  for (auto& e : plain) e.source = 2;
+  ASSERT_FALSE(sched.schedule_batch(plain, 3));
+
+  ASSERT_FALSE(sink.has("off", 0, 60));
+  ASSERT_EQ(sched.active_notes().size(), size_t(1));
+  g_test_time_us = 300000; esp_timer_fire_pending();
+  ASSERT_FALSE(sink.has("on", 0, 72));
+  ASSERT_FALSE(sink.has("on", 0, 74));
+  sched.all_notes_off(1);
+  ASSERT_TRUE(sink.has("off", 0, 60));
+}
+
+// Note-offs still queued when a panic comes belong to notes it has silenced.
+// They used to be dropped with the note's slot still taken, so after enough
+// panics no chord could sound any more.
+static void test_panics_do_not_use_up_the_voices() {
+  midi::Router router; CaptureSink sink; router.register_sink(&sink);
+  LedgerRouterSink ledger_sink(router);
+  engine::NoteLedger ledger(&ledger_sink);
+  engine::MidiScheduler sched; sched.start(&router, 0); sched.set_ledger(&ledger);
+  for (int i = 0; i < 20; ++i) {
+    const uint64_t t = static_cast<uint64_t>(i) * 100;
+    g_test_time_us = t * 1000;
+    sink.clear();
+    engine::ScheduledEvent chord[] = {make_on(t, 60), make_on(t, 64), make_on(t, 67),
+                                      make_off(t + 50, 60), make_off(t + 50, 64), make_off(t + 50, 67)};
+    ASSERT_TRUE(sched.schedule_batch(chord, 6));
+    for (uint8_t note : {60, 64, 67}) ASSERT_TRUE(sink.has("on", 0, note));
+    ledger.panic();
+    g_test_time_us = (t + 60) * 1000; esp_timer_fire_pending();
+    ASSERT_EQ(sched.active_notes().size(), size_t(0));
+  }
+}
+
 static void test_active_capacity_never_emits_untracked_note() {
   midi::Router router; CaptureSink sink; router.register_sink(&sink);
   engine::MidiScheduler sched; sched.start(&router, 0);
@@ -367,6 +416,30 @@ static void test_equal_time_preserves_order_and_zero_velocity_releases() {
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
+static void test_cancelling_spares_a_later_strike_that_already_sounds() {
+  g_test_time_us = 1'000'000;
+  midi::Router router; CaptureSink sink; router.register_sink(&sink);
+  engine::MidiScheduler sched;
+  sched.start(&router, 0);
+  const auto plan = [&](uint32_t strike, uint8_t note, uint64_t on_ms) {
+    engine::ScheduledEvent events[] = {make_on(on_ms, note), make_off(on_ms + 40, note)};
+    for (auto& ev : events) { ev.source = 1; ev.strike = strike; }
+    events[0].head = true;
+    sched.schedule_batch(events, 2);
+  };
+  // The tempo jumped up between planning the two.
+  plan(1, 60, 1150);
+  plan(2, 64, 1080);
+  g_test_time_us = 1'085'000;
+  esp_timer_fire_pending();
+  ASSERT_TRUE(sink.has("on", 0, 64));
+  sched.cancel_unstarted(1);
+  g_test_time_us = 1'300'000;
+  esp_timer_fire_pending();
+  ASSERT_TRUE(sink.has("off", 0, 64));
+  ASSERT_FALSE(sink.has("on", 0, 60));
+}
+
 int main() {
   TEST_SUITE("MidiScheduler — Timing & Ordering");
   RUN_TEST(test_single_noteon_fires_at_due_time);
@@ -392,8 +465,11 @@ int main() {
   RUN_TEST(test_active_notes_tracks_correctly);
 
   RUN_TEST(test_overflow_rejects_whole_batch_and_silences);
+  RUN_TEST(test_overflow_by_one_source_leaves_the_others_sounding);
+  RUN_TEST(test_panics_do_not_use_up_the_voices);
   RUN_TEST(test_active_capacity_never_emits_untracked_note);
   RUN_TEST(test_equal_time_preserves_order_and_zero_velocity_releases);
+  RUN_TEST(test_cancelling_spares_a_later_strike_that_already_sounds);
   test_print_result();
   return (g_fail > 0) ? 1 : 0;
 }

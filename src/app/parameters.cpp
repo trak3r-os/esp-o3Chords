@@ -10,71 +10,50 @@
 namespace app::parameters {
 namespace {
 constexpr Descriptor kDescriptors[] = {
-  {contract::ParamId::Velocity, "Velocity", "", 1, 127, 1, true, contract::ParameterFilter::Chord},
-  {contract::ParamId::Duration, "Duration", "ms", 20, 4000, 10, true, contract::ParameterFilter::Chord},
-  {contract::ParamId::Key, "Key", "", 0, 11, 1, false, contract::ParameterFilter::Chord},
+  // Row order in the menus follows this array. PLAY EDIT goes from what is
+  // played (key, scale, style) to how it feels.
+  {contract::ParamId::Key, "Key", "", 0, 11, 1, false, contract::ParameterFilter::Chord, true, false, true},
   {contract::ParamId::Scale, "Scale", "", 0, 21, 1, false, contract::ParameterFilter::Chord},
   {contract::ParamId::Articulation, "Articulation", "", 0, 2, 1, true, contract::ParameterFilter::Chord, true, false, true},
   {contract::ParamId::ArpRate, "Arp rate", "", 0, 3, 1, true, contract::ParameterFilter::Chord, true, false, true},
   {contract::ParamId::ArpPattern, "Arp pattern", "", 0, 6, 1, false, contract::ParameterFilter::Chord, true, false, true},
   {contract::ParamId::ArpOctaves, "Arp octaves", "", 1, 4, 1, true, contract::ParameterFilter::Chord},
-  {contract::ParamId::StrumFeel, "Strum feel", "", 0, 4, 1, true, contract::ParameterFilter::Chord},
-  {contract::ParamId::Swing, "Swing", "%", 0, 100, 1, true, contract::ParameterFilter::Chord},
-  {contract::ParamId::Humanize, "Humanize", "ms", 0, 40, 1, false, contract::ParameterFilter::Chord},
+  {contract::ParamId::ArpGate, "Arp gate", "%", 5, 100, 5, false, contract::ParameterFilter::Chord},
+  {contract::ParamId::StrumFeel, "Strum time", "ms", 0, 60, 1, true, contract::ParameterFilter::Chord},
+  {contract::ParamId::StrumRhythm, "Strum rhythm", "", 0, 4, 1, false, contract::ParameterFilter::Chord, true, false, true},
+  {contract::ParamId::PlayTrigger, "Trigger", "", 0, 2, 1, true, contract::ParameterFilter::Chord, true, false, true},
+  {contract::ParamId::Duration, "Duration", "ms", 20, 4000, 10, true, contract::ParameterFilter::Chord},
+  {contract::ParamId::Velocity, "Velocity", "", 1, 127, 1, true, contract::ParameterFilter::Chord},
   {contract::ParamId::Voicing, "Voicing", "", 0, 7, 1, false, contract::ParameterFilter::Chord},
-  {contract::ParamId::ChordChannel, "Chord channel", "", 0, 15, 1, false, contract::ParameterFilter::System},
-  // "Recipe" walks the factory presets; the family is implied by the preset,
-  // since this hardware has no joystick button to select a family
-  // separately. Declared first among the Joystick-filtered rows (row order in
-  // the menu follows this array's order) so it always renders as row 0: the
-  // encoder always starts on Recipe.
-  {contract::ParamId::JoystickRecipe, "Joystick recipe", "", 0, static_cast<int32_t>(app::PresetId::kCount) - 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
-  {contract::ParamId::LeadChannel, "Lead channel", "", 0, 15, 1, false, contract::ParameterFilter::Joystick},
-  // Vestigial JoystickAssignment fields (no preset uses them): still
-  // readable/mutable for whatever addresses them directly (commands.cpp),
-  // but hidden from the menu itself by visible() below — no screen shows
-  // them, and CONT's own x_cc/y_cc/curve/deadzone supersede the
-  // CC-target/curve pair.
-  {contract::ParamId::JoystickXTarget, "Joystick X", "", 0, 255, 1, false, contract::ParameterFilter::Joystick},
-  {contract::ParamId::JoystickYTarget, "Joystick Y", "", 0, 255, 1, false, contract::ParameterFilter::Joystick},
-  {contract::ParamId::JoystickCurve, "Joystick curve", "", 0, 255, 1, false, contract::ParameterFilter::Joystick},
-  // Applies regardless of which family/preset is active, so it belongs with
-  // the other global input toggles (System), not inside any one family's
-  // edit-menu block.
-  {contract::ParamId::KeypadAsJoy, "Keypad as joy", "", 0, 1, 1, false, contract::ParameterFilter::System},
-  {contract::ParamId::ClockSource, "Clock", "", 0, 2, 1, false, contract::ParameterFilter::System},
-  {contract::ParamId::UsbRole, "USB role", "", 0, 2, 1, false, contract::ParameterFilter::System},
-  {contract::ParamId::BleEnabled, "BLE", "", 0, 1, 1, false, contract::ParameterFilter::System},
-  {contract::ParamId::Advanced, "Advanced", "", 0, 1, 1, false, contract::ParameterFilter::System, false, true},
-  {contract::ParamId::Bpm, "BPM", "", 20, 300, 1, true, contract::ParameterFilter::Chord},
-  {contract::ParamId::JoystickInvertX, "Joystick invert X", "", 0, 1, 1, false, contract::ParameterFilter::System},
-  {contract::ParamId::JoystickInvertY, "Joystick invert Y", "", 0, 1, 1, false, contract::ParameterFilter::System},
-  // Rows for the Config fields the play screen and NOTES edit menu
-  // reference. Other Config fields (arp_gate_percent,
-  // voice_leading_complexity, solo_note_length_ms, velocity_random,
-  // accent_pattern, strum_rhythm, bend_range_semitones) stay row-less — no
-  // screen prints them.
   {contract::ParamId::VoiceLeading, "Voice leading", "", 0, 2, 1, true, contract::ParameterFilter::Chord, true, false, true},
   {contract::ParamId::Roll, "Roll", "ms", 0, 60, 1, true, contract::ParameterFilter::Chord},
   {contract::ParamId::RollDir, "Roll direction", "", 0, 3, 1, false, contract::ParameterFilter::Chord, true, false, true},
-  {contract::ParamId::PlayTrigger, "Trigger", "", 0, 2, 1, true, contract::ParameterFilter::Chord, true, false, true},
-  {contract::ParamId::SoloVelocity, "Vel", "", 1, 127, 1, false, contract::ParameterFilter::Joystick},
-  // Edit menu: one row per JoyFamilyState field, gated to the active family
-  // by visible() (see family_for_param() below) so only one family's block
-  // ever shows.
+  {contract::ParamId::Swing, "Swing", "%", 0, 100, 1, true, contract::ParameterFilter::Chord},
+  {contract::ParamId::Humanize, "Humanize", "ms", 0, 40, 1, false, contract::ParameterFilter::Chord},
+  {contract::ParamId::Accent, "Accent", "", 0, 3, 1, false, contract::ParameterFilter::Chord, true, false, true},
+  {contract::ParamId::VelocityRandom, "Vel random", "", 0, 30, 1, false, contract::ParameterFilter::Chord},
+  {contract::ParamId::Bpm, "BPM", "", 20, 300, 1, true, contract::ParameterFilter::Chord},
+  // "Recipe" walks the factory presets; the family is implied by the preset,
+  // since this hardware has no joystick button to select a family separately.
+  // First among the Joystick rows, so it is always row 0. Below it come the
+  // active preset's own rows (visible() gates them), then the shared ones.
+  {contract::ParamId::JoystickRecipe, "Joystick recipe", "", 0, static_cast<int32_t>(app::PresetId::kCount) - 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
+  {contract::ParamId::SoloStyle, "Style", "", 0, 3, 1, false, contract::ParameterFilter::Joystick, true, false, true},
+  {contract::ParamId::SoloSpeed, "Speed", "", 0, 4, 1, false, contract::ParameterFilter::Joystick, true, false, true},
+  {contract::ParamId::SoloOctave, "Octave", "", -2, 2, 1, false, contract::ParameterFilter::Joystick},
+  {contract::ParamId::SoloLatch, "Runs", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
+  {contract::ParamId::ChordLatch, "On release", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::NotesSource, "Source", "", 0, 4, 1, false, contract::ParameterFilter::Joystick, true, false, true},
-  {contract::ParamId::NotesGesture, "Gesture", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
+  {contract::ParamId::NotesGesture, "Gesture", "", 0, 2, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::NotesVoices, "Voices", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::NotesSustain, "Sustain", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::NotesMono, "Mono", "", 0, 1, 1, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::NotesOctave, "Octave", "", -2, 2, 1, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::NotesVelMode, "Vel mode", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::NotesChannel, "Channel", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
+  {contract::ParamId::SoloNoteLength, "Note length", "ms", 20, 4000, 20, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::ChordPalette, "Palette", "", 0, static_cast<int32_t>(app::kQualityMapCount) - 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
-  // Order and Retrigger are per-preset constants — kept readable/mutable
-  // (config_codec.cpp's migration, e.g.) but hidden from the menu by
-  // visible() below, same treatment as the vestigial JoystickAssignment
-  // fields above.
+  // Per-preset constants: readable and mutable, never a menu row.
   {contract::ParamId::ChordOrder, "Order", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::ChordRetrigger, "Retrigger", "", 0, 1, 1, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::ContXTarget, "X target", "", 0, 3, 1, false, contract::ParameterFilter::Joystick, true, false, true},
@@ -82,8 +61,9 @@ constexpr Descriptor kDescriptors[] = {
   {contract::ParamId::ContXCc, "X CC", "", 0, 127, 1, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::ContYCc, "Y CC", "", 0, 127, 1, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::ContBendSnap, "Bend snap", "", 0, 2, 1, false, contract::ParameterFilter::Joystick, true, false, true},
+  {contract::ParamId::BendRange, "Bend range", "", 0, 3, 1, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::ContCurve, "Curve", "", 0, 2, 1, false, contract::ParameterFilter::Joystick, true, false, true},
-  {contract::ParamId::ContDeadzone, "Deadzone", "%", 0, 100, 1, false, contract::ParameterFilter::Joystick},
+  {contract::ParamId::ContDeadzone, "Deadzone", "%", 0, 90, 1, false, contract::ParameterFilter::Joystick},
   {contract::ParamId::ParamUpDownTarget, "^v Target", "", 0, 19, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::ParamUpDownRole, "^v Role", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::ParamUpDownHold, "^v Hold", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
@@ -101,6 +81,22 @@ constexpr Descriptor kDescriptors[] = {
   {contract::ParamId::ParamNeSwHold, "NE Hold", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::ParamNeSwAmount, "NE Amount", "", 0, 1, 1, false, contract::ParameterFilter::Joystick, true, false, true},
   {contract::ParamId::ParamRetrigger, "Retrigger", "", 0, 1, 1, false, contract::ParameterFilter::Joystick},
+  {contract::ParamId::SoloVelocity, "Vel", "", 1, 127, 1, false, contract::ParameterFilter::Joystick},
+  {contract::ParamId::LeadChannel, "Lead channel", "", 0, 15, 1, false, contract::ParameterFilter::Joystick},
+  // Vestigial JoystickAssignment fields (no preset uses them): still
+  // readable/mutable for whatever addresses them directly (commands.cpp), but
+  // hidden from the menu by visible() below.
+  {contract::ParamId::JoystickXTarget, "Joystick X", "", 0, 255, 1, false, contract::ParameterFilter::Joystick},
+  {contract::ParamId::JoystickYTarget, "Joystick Y", "", 0, 255, 1, false, contract::ParameterFilter::Joystick},
+  {contract::ParamId::JoystickCurve, "Joystick curve", "", 0, 255, 1, false, contract::ParameterFilter::Joystick},
+  {contract::ParamId::ChordChannel, "Chord channel", "", 0, 15, 1, false, contract::ParameterFilter::System},
+  {contract::ParamId::KeypadAsJoy, "Keypad as joy", "", 0, 1, 1, false, contract::ParameterFilter::System},
+  {contract::ParamId::ClockSource, "Clock", "", 0, 2, 1, false, contract::ParameterFilter::System},
+  {contract::ParamId::UsbRole, "USB role", "", 0, 2, 1, false, contract::ParameterFilter::System},
+  {contract::ParamId::BleEnabled, "BLE", "", 0, 1, 1, false, contract::ParameterFilter::System},
+  {contract::ParamId::Advanced, "Advanced", "", 0, 1, 1, false, contract::ParameterFilter::System, false, true},
+  {contract::ParamId::JoystickInvertX, "Joystick invert X", "", 0, 1, 1, false, contract::ParameterFilter::System},
+  {contract::ParamId::JoystickInvertY, "Joystick invert Y", "", 0, 1, 1, false, contract::ParameterFilter::System},
 };
 
 // Family-scoped params (NOTES/CHORD/CONT/PARAM edit-menu rows) are gated by
@@ -114,6 +110,10 @@ bool family_for_param(contract::ParamId id, app::JoyFamily& out) {
   if (id >= P::ChordPalette && id <= P::ChordRetrigger) { out = app::JoyFamily::kChord; return true; }
   if (id >= P::ContXTarget && id <= P::ContDeadzone) { out = app::JoyFamily::kCont; return true; }
   if (id >= P::ParamUpDownTarget && id <= P::ParamRetrigger) { out = app::JoyFamily::kParam; return true; }
+  if (id >= P::SoloStyle && id <= P::SoloLatch) { out = app::JoyFamily::kSolo; return true; }
+  if (id == P::ChordLatch) { out = app::JoyFamily::kChord; return true; }
+  if (id == P::BendRange) { out = app::JoyFamily::kCont; return true; }
+  if (id == P::SoloNoteLength) { out = app::JoyFamily::kNotes; return true; }
   return false;
 }
 
@@ -128,8 +128,10 @@ const char* arp_rate_name(int32_t value) {
 }
 
 const char* arp_pattern_name(int32_t value) {
+  // Nine characters at most, or "Arp pattern" and its value overrun the row.
+  // "Up & Down" plays the top and bottom notes twice, "Up-Down" once.
   static constexpr const char* kNames[] = {
-      "Up", "Down", "Up-Down", "Down-Up", "Up-Down Inclusive", "Random", "Played Order"};
+      "Up", "Down", "Up-Down", "Down-Up", "Up & Down", "Random", "As played"};
   return value >= 0 && value < 7 ? kNames[value] : "Unknown";
 }
 
@@ -141,7 +143,17 @@ const char* name_from(int32_t value, std::initializer_list<const char*> names) {
   return value >= 0 && value < n ? *(names.begin() + value) : "Unknown";
 }
 const char* note_source_name(int32_t v) { return name_from(v, {"Degrees", "Scale", "Chord tones", "Intervals", "Pentatonic"}); }
-const char* note_gesture_name(int32_t v) { return name_from(v, {"Clock", "Walk"}); }
+const char* note_gesture_name(int32_t v) { return name_from(v, {"Clock", "Walk", "Sweep"}); }
+const char* solo_style_name(int32_t v) { return name_from(v, {"Melodic", "Blues", "Bebop", "Flow"}); }
+const char* solo_speed_name(int32_t v) { return name_from(v, {"Stick", "Quarter", "Eighth", "Triplet", "Sixteenth"}); }
+const char* strum_rhythm_name(int32_t v) { return name_from(v, {"Off", "Salsa", "Bossa", "Reggae", "Funk"}); }
+const char* accent_name(int32_t v) { return name_from(v, {"Off", "Downbeat", "Backbeat", "Every 4th"}); }
+// The four bend ranges synths agree on, as the row's 0-3 index.
+constexpr uint8_t kBendRanges[] = {2, 5, 7, 12};
+int32_t bend_range_index(uint8_t semitones) {
+  for (int32_t i = 0; i < 4; ++i) if (kBendRanges[i] == semitones) return i;
+  return 3;
+}
 const char* note_voices_name(int32_t v) { return name_from(v, {"Note", "Chord"}); }
 const char* note_sustain_name(int32_t v) { return name_from(v, {"Momentary", "Latch"}); }
 const char* note_velmode_name(int32_t v) { return name_from(v, {"Fixed", "Distance"}); }
@@ -253,7 +265,7 @@ ReadResult read(const contract::Config& c, contract::ParamId id) {
     case P::ContYCc: return {true, c.joy_families.cont.y_cc};
     case P::ContBendSnap: return {true, static_cast<int32_t>(c.joy_families.cont.bend_snap)};
     case P::ContCurve: return {true, c.joy_families.cont.curve};
-    case P::ContDeadzone: return {true, c.joy_families.cont.deadzone};
+    case P::ContDeadzone: return {true, std::min<int32_t>(c.joy_families.cont.deadzone, 90)};
     case P::ParamUpDownTarget: return {true, static_cast<int32_t>(c.joy_families.param.up_down.target)};
     case P::ParamUpDownRole: return {true, static_cast<int32_t>(c.joy_families.param.up_down.role)};
     case P::ParamUpDownHold: return {true, static_cast<int32_t>(c.joy_families.param.up_down.hold)};
@@ -271,8 +283,77 @@ ReadResult read(const contract::Config& c, contract::ParamId id) {
     case P::ParamNeSwHold: return {true, static_cast<int32_t>(c.joy_families.param.ne_sw.hold)};
     case P::ParamNeSwAmount: return {true, static_cast<int32_t>(c.joy_families.param.ne_sw.amount)};
     case P::ParamRetrigger: return {true, c.joy_families.param.retrigger_on_change ? 1 : 0};
+    case P::SoloStyle: return {true, static_cast<int32_t>(c.joy_families.solo.style)};
+    case P::SoloSpeed: return {true, static_cast<int32_t>(c.joy_families.solo.speed)};
+    case P::SoloOctave: return {true, c.joy_families.solo.octave};
+    case P::SoloLatch: return {true, c.joy_families.solo.latch ? 1 : 0};
+    case P::ChordLatch: return {true, c.joy_families.chord.latch ? 1 : 0};
+    case P::StrumRhythm: return {true, c.strum_rhythm};
+    case P::ArpGate: return {true, c.arp_gate_percent};
+    case P::Accent: return {true, c.accent_pattern};
+    case P::VelocityRandom: return {true, c.velocity_random};
+    case P::BendRange: return {true, bend_range_index(c.bend_range_semitones)};
+    case P::SoloNoteLength: return {true, c.solo_note_length_ms};
     default: return {};
   }
+}
+
+namespace {
+// A row whose value nothing would use right now is only noise in the menu.
+bool chord_row_applies(const contract::Config& c, contract::ParamId id) {
+  using P = contract::ParamId;
+  const bool arp = c.articulation == contract::Articulation::Arp;
+  const bool strum = c.articulation == contract::Articulation::Strum;
+  const bool rhythm = strum && c.strum_rhythm != 0;
+  switch (id) {
+    case P::ArpRate: case P::ArpPattern: case P::ArpOctaves: case P::ArpGate: return arp;
+    case P::StrumFeel: case P::StrumRhythm: return strum;
+    case P::Roll: return !arp;
+    case P::RollDir: return !arp && c.roll_ms > 0;
+    // With Trigger on Hold the key decides the length, unless a strum rhythm
+    // is re-striking the chord. The notes of an arpeggio follow its gate.
+    case P::Duration: return !arp && (c.play_trigger != 1 || rhythm);
+    case P::Accent: return arp || rhythm;  // it needs a beat to fall on
+    default: return true;
+  }
+}
+
+bool joystick_row_applies(const contract::Config& c, contract::ParamId id) {
+  using P = contract::ParamId;
+  using app::ContTarget;
+  const auto preset = c.active_preset;
+  const auto family = app::kPresets[static_cast<size_t>(preset)].family;
+  const auto& notes = c.joy_families.notes;
+  const auto& cont = c.joy_families.cont;
+  const bool sweep = notes.gesture == app::NoteGesture::kSweep;
+  const auto uses = [&](ContTarget t) { return cont.x_target == t || cont.y_target == t; };
+  switch (id) {
+    case P::NotesVoices: case P::NotesSustain: case P::NotesMono: return !sweep;
+    // Held notes end with the stick; a length only matters when they do not.
+    case P::SoloNoteLength: return sweep || (notes.sustain == app::NoteSustain::kMomentary && c.play_trigger != 1);
+    case P::ChordPalette: return preset == app::PresetId::kColors || preset == app::PresetId::kDiscover;
+    case P::ChordLatch: return preset == app::PresetId::kMorph || preset == app::PresetId::kPulse;
+    case P::ContXCc: return cont.x_target == ContTarget::kCc;
+    case P::ContYCc: return cont.y_target == ContTarget::kCc;
+    case P::ContBendSnap: return uses(ContTarget::kBend);
+    case P::BendRange: return uses(ContTarget::kBend) || uses(ContTarget::kVibrato);
+    case P::SoloVelocity: return family == app::JoyFamily::kNotes || family == app::JoyFamily::kSolo;
+    case P::LeadChannel:
+      // Bend and vibrato move the chords, so they go out on the chord channel.
+      return family == app::JoyFamily::kSolo ||
+             (family == app::JoyFamily::kCont && (uses(ContTarget::kCc) || uses(ContTarget::kAftertouch))) ||
+             (family == app::JoyFamily::kNotes && notes.channel == app::NoteChannel::kLead);
+    default: return true;
+  }
+}
+}  // namespace
+
+bool applies(const contract::Config& c, contract::ParamId id) {
+  const auto* d = find(id);
+  if (!d) return false;
+  if (d->filter == contract::ParameterFilter::Chord) return chord_row_applies(c, id);
+  if (d->filter == contract::ParameterFilter::Joystick) return joystick_row_applies(c, id);
+  return true;
 }
 
 bool visible(const contract::Config& c, contract::ParamId id, contract::ParameterFilter filter, bool /*advanced*/) {
@@ -291,7 +372,16 @@ bool visible(const contract::Config& c, contract::ParamId id, contract::Paramete
       if (field_family != active) return false;
     }
   }
-  return read(c, id).applicable;
+  return applies(c, id) && read(c, id).applicable;
+}
+
+int32_t turn_factor(contract::ParamId id, uint32_t dt_ms) {
+  const auto* d = find(id);
+  if (!d || d->wraps || dt_ms == 0 || dt_ms >= 60) return 1;
+  const int32_t steps = (d->max - d->min) / d->step;
+  if (!d->unit[0] && steps < 30) return 1;  // Scale, channels, octaves
+  if (dt_ms > 40) return 2;
+  return std::clamp<int32_t>(steps / (dt_ms > 25 ? 50 : 20), 2, 16);
 }
 
 bool mutate(contract::Config& c, contract::ParamId id, int32_t delta) {
@@ -360,6 +450,17 @@ bool mutate(contract::Config& c, contract::ParamId id, int32_t delta) {
     case contract::ParamId::ParamNeSwHold: c.joy_families.param.ne_sw.hold = static_cast<app::AxisHold>(next); break;
     case contract::ParamId::ParamNeSwAmount: c.joy_families.param.ne_sw.amount = static_cast<app::AxisAmount>(next); break;
     case contract::ParamId::ParamRetrigger: c.joy_families.param.retrigger_on_change = next != 0; break;
+    case contract::ParamId::SoloStyle: c.joy_families.solo.style = static_cast<app::SoloStyle>(next); break;
+    case contract::ParamId::SoloSpeed: c.joy_families.solo.speed = static_cast<app::SoloSpeed>(next); break;
+    case contract::ParamId::SoloOctave: c.joy_families.solo.octave = static_cast<int8_t>(next); break;
+    case contract::ParamId::SoloLatch: c.joy_families.solo.latch = next != 0; break;
+    case contract::ParamId::ChordLatch: c.joy_families.chord.latch = next != 0; break;
+    case contract::ParamId::StrumRhythm: c.strum_rhythm = next; break;
+    case contract::ParamId::ArpGate: c.arp_gate_percent = next; break;
+    case contract::ParamId::Accent: c.accent_pattern = next; break;
+    case contract::ParamId::VelocityRandom: c.velocity_random = next; break;
+    case contract::ParamId::BendRange: c.bend_range_semitones = kBendRanges[next]; break;
+    case contract::ParamId::SoloNoteLength: c.solo_note_length_ms = next; break;
     default: return false;
   }
   return true;
@@ -415,6 +516,14 @@ bool format(const contract::Config& c, contract::ParamId id, char* label, size_t
   else if (id == contract::ParamId::ParamUpDownAmount || id == contract::ParamId::ParamLeftRightAmount ||
            id == contract::ParamId::ParamNwSeAmount || id == contract::ParamId::ParamNeSwAmount)
     std::snprintf(value, vl, "%s", axis_amount_name(r.value));
+  else if (id == contract::ParamId::SoloStyle) std::snprintf(value, vl, "%s", solo_style_name(r.value));
+  else if (id == contract::ParamId::SoloSpeed) std::snprintf(value, vl, "%s", solo_speed_name(r.value));
+  else if (id == contract::ParamId::SoloOctave) std::snprintf(value, vl, "%+ld", static_cast<long>(r.value));
+  else if (id == contract::ParamId::SoloLatch) std::snprintf(value, vl, "%s", r.value ? "Latched" : "While pushed");
+  else if (id == contract::ParamId::ChordLatch) std::snprintf(value, vl, "%s", r.value ? "Keep" : "Return");
+  else if (id == contract::ParamId::StrumRhythm) std::snprintf(value, vl, "%s", strum_rhythm_name(r.value));
+  else if (id == contract::ParamId::Accent) std::snprintf(value, vl, "%s", accent_name(r.value));
+  else if (id == contract::ParamId::BendRange) std::snprintf(value, vl, "+/-%u st", kBendRanges[std::clamp<int32_t>(r.value, 0, 3)]);
   else std::snprintf(value, vl, "%ld%s", static_cast<long>(r.value), d->unit);
   return true;
 }

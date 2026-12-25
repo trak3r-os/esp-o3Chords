@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <climits>
-#include <initializer_list>
+#include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 
-#include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
 
 namespace engine {
 
@@ -23,7 +25,9 @@ bool Engine::begin() {
   performer_.set_humanize_ms(6);
   performer_.set_note_length_ms(240);
 
-  update_step_interval();
+  rng_.seed(esp_random());
+  arpeggiator_.seed(esp_random());
+
   return true;
 }
 
@@ -33,9 +37,19 @@ void Engine::set_router(midi::Router* router) {
   scheduler_.set_admission_failure_callback(&Engine::admission_failed, this);
 }
 
+// Runs on whichever task dispatched the refused notes, usually the esp_timer
+// one, so it only leaves a mark: the held state may be in use right now.
 void Engine::admission_failed(void* owner, app::contract::SourceId source) {
-  auto* engine = static_cast<Engine*>(owner);
-  if (source == kChordSource || source == kLeadSource) engine->reset_held_state();
+  static_cast<Engine*>(owner)->failed_sources_.fetch_or(1u << (source & 31u));
+}
+
+void Engine::collect_admission_failures() {
+  const uint32_t failed = failed_sources_.exchange(0);
+  // A pulse tries again at its next hit; the key under it is still down.
+  if (!held_active_ || pulse_running() || !(failed & (1u << held_source_))) return;
+  // Notes played since the refusal would lose the key that ends them.
+  scheduler_.all_notes_off(held_source_);
+  reset_held_state();
 }
 
 void Engine::set_playing(bool playing) {
@@ -47,14 +61,26 @@ void Engine::set_playing(bool playing) {
   }
 }
 
+void Engine::silence_all_sources() {
+  for (auto source : {kChordSource, kLeadSource, kPluckSource, kSoloSource}) scheduler_.all_notes_off(source);
+  held_plan_ = Plan{};
+  pulse_plan_ = Plan{};
+  solo_plan_.clear();
+}
+
 void Engine::all_notes_off() {
-  scheduler_.all_notes_off();
-  scheduler_.all_notes_off(kLeadSource);
-  ESP_LOGI("Engine", "All notes silenced");
+  silence_all_sources();
+  reset_held_state();
+  stop_pulse();
+  stop_solo();
+  ESP_LOGD("Engine", "All notes silenced");
 }
 
 void Engine::invalidate_source(app::contract::SourceId source) {
   scheduler_.invalidate_source(source);
+  if (held_active_ && source == held_source_) reset_held_state();
+  if (source == kChordSource) stop_pulse();
+  if (source == kSoloSource) stop_solo();
 }
 
 uint16_t Engine::consume_clock_ticks() {
@@ -70,28 +96,56 @@ uint16_t Engine::consume_clock_ticks() {
 void Engine::set_key(const std::string& key) {
   if (key == key_) return;
   key_ = key;
-  prev_chord_notes_.clear();
+  clear_prev_chord();
 }
 
 void Engine::set_scale(const std::string& scale) {
   if (scale == scale_name_) return;
   scale_name_ = scale;
-  prev_chord_notes_.clear();
+  clear_prev_chord();
 }
 
-void Engine::clear_prev_chord() { prev_chord_notes_.clear(); }
+void Engine::clear_prev_chord() {
+  prev_chord_notes_.clear();
+  struck_notes_.clear();
+}
 
 void Engine::shift_prev_chord(int8_t semitones) {
-  for (auto& n : prev_chord_notes_) {
-    int v = static_cast<int>(n) + semitones;
-    n = static_cast<uint8_t>(std::clamp(v, 0, 127));
+  for (auto* notes : {&prev_chord_notes_, &struck_notes_}) {
+    for (auto& n : *notes) {
+      int v = static_cast<int>(n) + semitones;
+      n = static_cast<uint8_t>(std::clamp(v, 0, 127));
+    }
   }
 }
 
 void Engine::set_bpm(float bpm) {
+  const double interval_us = midi_clock_.timeline().interval_us;
   timing_.set_bpm(bpm);
   midi_clock_.set_internal_bpm(bpm);
-  update_step_interval();
+  // Attacks planned at the old tempo would sound late, after a big jump even
+  // behind the ones that follow them.
+  if (router_ && midi_clock_.timeline().interval_us != interval_us) {
+    take_back_plans();
+    plan_again();
+  }
+}
+
+void Engine::take_back_plans() {
+  if (pulse_active()) {
+    Planned next;
+    if (take_back(kChordSource, pulse_plan_, next)) pulse_next_tick_ = static_cast<uint32_t>(next.tick);
+  } else if (held_active_) {
+    replan_held();
+  }
+  if (solo_running_) take_back_solo();
+}
+
+void Engine::plan_again() {
+  const uint64_t now_ms = esp_timer_get_time() / 1000;
+  service_held(now_ms);
+  service_pulse(now_ms);
+  service_solo(now_ms);
 }
 
 void Engine::set_bend_range(int semitones) { bend_range_semitones_ = semitones; }
@@ -99,25 +153,27 @@ void Engine::set_bend_range(int semitones) { bend_range_semitones_ = semitones; 
 void Engine::set_bend_glide_ms(int ms) { bend_glide_ms_ = ms; }
 
 void Engine::set_channel(uint8_t channel) {
-  channel_ = channel;
-  scheduler_.set_channel(channel);
-  if (!lead_channel_explicit_) lead_channel_ = channel;
+  if (channel != channel_) {
+    take_back_plans();  // to play on the new channel what silencing the old one would drop
+    scheduler_.all_notes_off(kPluckSource);  // strings may play on this one too
+    channel_ = channel;
+    scheduler_.set_channel(channel);
+    plan_again();
+  }
+  if (!lead_channel_explicit_) move_lead(channel);
 }
 
 void Engine::set_lead_channel(uint8_t channel) {
   lead_channel_explicit_ = true;
-  if (channel == lead_channel_) return;
-  scheduler_.all_notes_off(kLeadSource);
-  lead_channel_ = channel;
+  move_lead(channel);
 }
 
-void Engine::update_step_interval() {
-  const float bpm = timing_.bpm();
-  if (bpm <= 0.1f) {
-    step_interval_ms_ = 500;
-    return;
-  }
-  step_interval_ms_ = static_cast<uint32_t>((60.0f / bpm) * 1000.0f);
+void Engine::move_lead(uint8_t channel) {
+  if (channel == lead_channel_) return;
+  take_back_plans();
+  for (auto source : {kLeadSource, kPluckSource, kSoloSource}) scheduler_.all_notes_off(source);
+  lead_channel_ = channel;
+  plan_again();
 }
 
 const Chord* Engine::find_chord(const std::string& quality) const {
@@ -152,7 +208,7 @@ uint8_t Engine::resolve_root(const ProgressionStep& step) const {
   return static_cast<uint8_t>(note);
 }
 
-util::FixedVec<uint8_t, Engine::kMaxChordNotes> Engine::build_chord(const ProgressionStep& step) const {
+Engine::ChordNotes Engine::build_chord(const ProgressionStep& step) const {
   util::FixedVec<uint8_t, kMaxChordNotes> notes;
   const Chord* chord = find_chord(step.chord_quality);
   const int root = resolve_root(step);
@@ -210,8 +266,11 @@ int common_tones(const uint8_t* a, size_t na, const uint8_t* b, size_t nb) {
 // Voice leading only ever considers placements whose bass lies within half
 // an octave of the key's tonic at the selected register, so a long
 // progression cannot creep up or down the keyboard: after any number of
-// chords, the tonic still sits where the Octave setting put it.
-util::FixedVec<uint8_t, Engine::kMaxChordNotes> Engine::voice_chord(ProgressionStep step) {
+// chords, the tonic still sits where the Octave setting put it. A morph may
+// also stay around the chord it reshapes, which can lie outside that window
+// (the first chord of a passage sounds as written); it cannot creep either,
+// since every morph is led from the chord as struck.
+Engine::ChordNotes Engine::voice_chord(ProgressionStep step, bool morph) {
   const Chord* chord = find_chord(step.chord_quality);
   const uint8_t size = chord ? static_cast<uint8_t>(std::min<size_t>(chord->intervals.size(), kMaxChordNotes)) : 1;
   const bool led = modifier_.voice_leads() && size > 1;
@@ -240,11 +299,14 @@ util::FixedVec<uint8_t, Engine::kMaxChordNotes> Engine::voice_chord(ProgressionS
       for (int shift : {0, -12, 12}) {
         const int bass = static_cast<int>(*std::min_element(close.begin(), close.end())) + shift;
         const int top = static_cast<int>(*std::max_element(close.begin(), close.end())) + shift;
-        if (bass < anchor - 6 || bass > anchor + 6 || bass < 0 || top > 127) continue;
+        const bool in_register = bass >= anchor - 6 && bass <= anchor + 6;
+        if ((!in_register && !morph) || bass < 0 || top > 127) continue;
         util::FixedVec<uint8_t, kMaxChordNotes> candidate;
         for (uint8_t note : close) candidate.push_back(static_cast<uint8_t>(note + shift));
         apply_voicing_spread(candidate, static_cast<uint8_t>(std::clamp(root + shift, 0, 127)));
         std::sort(candidate.begin(), candidate.end());
+        if (!in_register && std::abs(static_cast<int>(candidate[0]) - static_cast<int>(prev_chord_notes_[0])) > 6)
+          continue;
         int score = chord_movement(candidate.data(), candidate.size(),
                                    prev_chord_notes_.data(), prev_chord_notes_.size());
         // Common: a note that can stay exactly where it was outweighs any
@@ -271,6 +333,19 @@ util::FixedVec<uint8_t, Engine::kMaxChordNotes> Engine::voice_chord(ProgressionS
   return notes;
 }
 
+Engine::ChordNotes Engine::strike_voicing(size_t step_index) {
+  const ChordNotes notes = voice_chord(modifier_.apply(progression_.steps()[step_index]));
+  struck_notes_ = prev_chord_notes_;
+  struck_step_ = step_index;
+  return notes;
+}
+
+Engine::ChordNotes Engine::morph_voicing(size_t step_index) {
+  if (struck_notes_.empty() || struck_step_ != step_index) return strike_voicing(step_index);
+  prev_chord_notes_ = struck_notes_;
+  return voice_chord(modifier_.apply(progression_.steps()[step_index]), true);
+}
+
 namespace {
 uint8_t drop_octave(uint8_t note) { return note >= 12 ? static_cast<uint8_t>(note - 12) : note; }
 uint8_t raise_octave(uint8_t note) { return note <= 115 ? static_cast<uint8_t>(note + 12) : note; }
@@ -283,8 +358,7 @@ uint8_t raise_octave(uint8_t note) { return note <= 115 ? static_cast<uint8_t>(n
 // inversion has rotated the chord. Root/9th derivation is the one exception,
 // since it must come from the chord root and scale (`root_note`), not from a
 // voice's position.
-void Engine::apply_voicing_spread(util::FixedVec<uint8_t, kMaxChordNotes>& notes,
-                                   uint8_t root_note) const {
+void Engine::apply_voicing_spread(ChordNotes& notes, uint8_t root_note) const {
   if (notes.size() < 2) return;
   const auto vs = modifier_.voicing_spread();
   if (vs == VoicingSpread::kDefault) return;
@@ -373,11 +447,12 @@ void Engine::play_step(uint64_t now_ms) {
   const auto& base_step = progression_.steps()[step_index_];
 
   // Apply real-time modifiers (non-destructive)
-  ProgressionStep modified_step = modifier_.apply(base_step);
-  auto notes = voice_chord(modified_step);
+  const ProgressionStep modified_step = modifier_.apply(base_step);
+  const auto notes = strike_voicing(step_index_);
 
-  // Collect all events for this step, then schedule as a batch.
-  util::FixedVec<ScheduledEvent, 32> batch;
+  // Collect all events for this step, then schedule as a batch: two bends and
+  // the notes of a chord, or of a bar of sixteenths, each with its end.
+  util::FixedVec<ScheduledEvent, 2 + 2 * kMaxChordNotes> batch;
 
   // Emit pitch bend toward next chord if requested.
   // Pre-bend is always the full-range minimum (-8192): the semitone range is
@@ -401,8 +476,7 @@ void Engine::play_step(uint64_t now_ms) {
     // vector.  Schedule them directly rather than wrapping everything as kNoteOn
     // and adding a second redundant note-off — that would corrupt active_notes_
     // and send doubled note-offs.
-    note_events = arpeggiator_.render_arp(notes, timing_.bpm(), now_ms,
-                                          step_interval_ms_, modified_step.velocity, channel_);
+    note_events = render_arp_round(notes, now_ms, modified_step.velocity, channel_);
     for (const auto& ev : note_events) {
       if (ev.velocity > 0) {
         batch.push_back(ScheduledEvent{now_ms + ev.offset_ms, 0, EventType::kNoteOn, ev.note, ev.velocity, 0,
@@ -429,63 +503,101 @@ void Engine::play_step(uint64_t now_ms) {
 }
 
 void Engine::loop() {
-  uint64_t now_us = esp_timer_get_time();
-  uint64_t now_ms = now_us / 1000;
+  const uint64_t now_us = esp_timer_get_time();
+  const uint64_t now_ms = now_us / 1000;
 
+  collect_admission_failures();
   const auto before_clock = midi_clock_.snapshot();
 
   // Process incoming MIDI clock ticks and compute external BPM.
-  // Returns number of ticks processed (for tick-driven arp scheduling).
-  uint16_t ticks = midi_clock_.update(now_us);
+  const uint16_t ticks = midi_clock_.update(now_us);
   const auto clock = midi_clock_.snapshot();
   pending_clock_ticks_ = static_cast<uint16_t>(pending_clock_ticks_ + ticks);
 
-  if (before_clock.running && !clock.running) {
-    // Stop is a barrier for scheduled attacks, but releases are emitted by
-    // the ledger while clearing both held sources.
-    scheduler_.all_notes_off();
-    scheduler_.all_notes_off(kLeadSource);
+  // Stop silences everything that was playing and takes back what was planned.
+  if ((before_clock.running && !clock.running) || (!before_clock.stopped && clock.stopped)) {
+    silence_all_sources();
+    if (held_one_round_) reset_held_state();  // no key waits for the next Start
   }
-  if ((clock.locked && (!before_clock.locked || before_clock.source != clock.source)) ||
-      (clock.running && !before_clock.running)) {
-    // Never replay the elapsed wall-clock gap as a burst after relock, or
-    // after the transport resumes from a Stop with a chord still held.
-    held_arp_tick_acc_ = 0;
-    held_arp_phase_ms_ = static_cast<double>(now_ms);
-    held_rhythm_tick_acc_ = 0;
-    held_rhythm_hit_index_ = 0;
-    held_rhythm_bar_start_ms_ = now_ms;
-  }
-  last_clock_locked_ = clock.locked;
-  last_clock_running_ = clock.running;
-  last_clock_source_ = clock.source;
 
   // Sync effective BPM from external clock when active.
   float eff_bpm = midi_clock_.effective_bpm();
-  if (eff_bpm != timing_.bpm()) {
-    timing_.set_bpm(eff_bpm);
-    update_step_interval();
-  }
+  if (eff_bpm != timing_.bpm()) timing_.set_bpm(eff_bpm);
+
+  if (midi_clock_.timeline().epoch != clock_epoch_) clock_moved();
 
   // Event dispatch is handled by the MidiScheduler's esp_timer callback.
-  // We only need to feed the scheduler with lookahead events for held notes.
-  service_held(now_ms, ticks);
+  // We only need to feed the scheduler with lookahead events.
+  service_held(now_ms);
+  service_pulse(now_ms);
+  service_solo(now_ms);
 }
 
-uint32_t Engine::get_arp_interval_ms(float bpm) const {
-  float quarter_note_ms = (60.0f / bpm) * 1000.0f;
-  using R = ArpRate;
-  switch (arpeggiator_.rate()) {
-    case R::kQuarter:
-      return static_cast<uint32_t>(quarter_note_ms);
-    case R::kEighth:
-      return static_cast<uint32_t>(quarter_note_ms / 2.0f);
-    case R::kSixteenth:
-      return static_cast<uint32_t>(quarter_note_ms / 4.0f);
-    case R::kTriplet:
-      return static_cast<uint32_t>(quarter_note_ms / 3.0f);
-    default:
-      return static_cast<uint32_t>(quarter_note_ms / 2.0f);
+uint64_t Engine::tick_ms(double tick) const {
+  const double us = midi_clock_.timeline().us_at(tick);
+  return us > 0.0 ? static_cast<uint64_t>((us + 500.0) / 1000.0) : 0;
+}
+
+double Engine::tick_now() const {
+  return std::max(0.0, midi_clock_.timeline().tick_at(static_cast<double>(esp_timer_get_time())));
+}
+
+double Engine::plan_until() const {
+  const auto timeline = midi_clock_.timeline();
+  double now = timeline.tick_at(static_cast<double>(esp_timer_get_time()));
+  // Only ticks received authorise attacks: a master that goes quiet is
+  // followed for the length of the lookahead and no further.
+  if (timeline.external) now = std::min(now, timeline.tick + 1.0);
+  return now + static_cast<double>(kLookaheadMs) * 1000.0 / timeline.interval_us;
+}
+
+// Swing delays every other eighth or sixteenth: 100% by half a step (dotted),
+// 67% is triplet swing. Beats and triplets stay where they are.
+double Engine::swing_ticks(uint32_t step, uint16_t ticks_per_step) const {
+  if (step % 2 == 0 || (ticks_per_step != 12 && ticks_per_step != 6)) return 0.0;
+  return ticks_per_step * performer_.swing_percent() / 200.0;
+}
+
+void Engine::Plan::sounded_until(uint64_t now_ms) {
+  while (!ahead.empty() && ahead[0].due_ms <= now_ms) {
+    last_tick = ahead[0].tick;
+    last_ms = ahead[0].due_ms;
+    ahead.erase(ahead.begin());
+  }
+}
+
+bool Engine::take_back(app::contract::SourceId source, Plan& plan, Planned& next) {
+  plan.sounded_until(scheduler_.cancel_unstarted(source));
+  if (plan.ahead.empty()) return false;
+  next = plan.ahead[0];
+  plan.ahead.clear();
+  return true;
+}
+
+// A Start, a new master or a lost one: positions counted before mean nothing
+// now. Whatever is playing falls in with the new beat, without replaying the
+// time in between as a burst.
+void Engine::clock_moved() {
+  const auto timeline = midi_clock_.timeline();
+  clock_epoch_ = timeline.epoch;
+  // The tick that brought the news may be a loop pass old; a downbeat that is
+  // only just gone is still worth playing.
+  const double from = std::max(0.0, timeline.tick - kLateMs * 1000.0 / timeline.interval_us);
+  if (held_active_ && router_) {
+    replan_held();
+    held_plan_.last_tick = -1.0;
+    held_rhythm_hit_index_ = 0;
+    fall_in_held(from);
+  }
+  if (pulse_active() && router_) {
+    Planned next;
+    take_back(kChordSource, pulse_plan_, next);
+    pulse_plan_.last_tick = -1.0;
+    pulse_next_tick_ = static_cast<uint32_t>(std::ceil(from));
+  }
+  if (solo_running_ && router_) {
+    take_back_solo();
+    solo_next_tick_ = static_cast<uint32_t>(std::ceil(from / kTicksPerSixteenth)) * kTicksPerSixteenth;
   }
 }
 
@@ -500,8 +612,7 @@ uint16_t Engine::get_arp_ticks_per_step(ArpRate rate) {
   }
 }
 
-util::FixedVec<uint8_t, Engine::kMaxArpSeq> Engine::generate_arp_sequence(
-    const util::FixedVec<uint8_t, kMaxChordNotes>& base_notes) const {
+util::FixedVec<uint8_t, Engine::kMaxArpSeq> Engine::generate_arp_sequence(const ChordNotes& base_notes) {
   util::FixedVec<uint8_t, kMaxArpSeq> seq;
   if (base_notes.empty()) return seq;
 
@@ -541,7 +652,7 @@ util::FixedVec<uint8_t, Engine::kMaxArpSeq> Engine::generate_arp_sequence(
     case P::kRandom:
       seq = expanded;
       for (size_t i = seq.size() - 1; i > 0; --i) {
-        size_t j = static_cast<size_t>(rand() % (i + 1));
+        const size_t j = rng_.below(static_cast<uint32_t>(i + 1));
         std::swap(seq[i], seq[j]);
       }
       break;
@@ -553,156 +664,200 @@ util::FixedVec<uint8_t, Engine::kMaxArpSeq> Engine::generate_arp_sequence(
   return seq;
 }
 
-void Engine::service_held(uint64_t now_ms, uint16_t ticks) {
-  if (!held_active_ || !router_) return;
+void Engine::service_held(uint64_t now_ms) {
+  // No key holds a one-shot: when time stops passing, the rest of it is gone
+  // too, or it would turn up by itself with the next clock.
+  if (held_one_round_ && !midi_clock_.timeline().running) reset_held_state();
+  // While a pulse runs it does the attacking; the arpeggio or rhythm waits.
+  if (!held_active_ || !router_ || !clock_ready() || pulse_active()) return;
+  held_plan_.sounded_until(now_ms);
+  const double until = plan_until();
+  const bool more = held_is_arp_ ? plan_arp(now_ms, until) : held_is_strum_rhythm_ && plan_strum(now_ms, until);
+  if (held_one_round_ && !more && held_plan_.ahead.empty()) reset_held_state();
+}
 
-  const auto clock = midi_clock_.snapshot();
-  if (clock.mode == ClockMode::kExternal && (!clock.locked || !clock.running)) return;
-  // External wall-clock time can place deadlines, but cannot authorize new
-  // rhythmic attacks. Producers advance only on fresh external ticks.
-  if (clock.mode == ClockMode::kExternal && ticks == 0) return;
-
-  const uint64_t lookahead = now_ms + kLookaheadMs;
-
-  // --- Held arpeggio: unified tick-driven scheduling ---
-  // Both internal and external clocks generate PPQ ticks. We count ticks
-  // to gate advancement (phase-locked) and use a double-precision phase
-  // accumulator for scheduling (eliminates integer truncation drift).
-  if (held_is_arp_) {
-    if (held_arp_sequence_.empty()) return;
-
-    held_arp_tick_acc_ += ticks;
-    const uint16_t ticks_per_step = get_arp_ticks_per_step(arpeggiator_.rate());
-
-    // Compute precise interval and gate using double (no truncation).
-    const double bpm = static_cast<double>(timing_.bpm());
-    double interval_ms = 60000.0 / bpm;
-    switch (arpeggiator_.rate()) {
-      case ArpRate::kEighth:    interval_ms /= 2.0; break;
-      case ArpRate::kSixteenth: interval_ms /= 4.0; break;
-      case ArpRate::kTriplet:   interval_ms /= 3.0; break;
-      default: break;
-    }
-    const uint32_t gate_ms = static_cast<uint32_t>(
-        interval_ms * arpeggiator_.gate_percent() / 100.0);
-
-    while (held_arp_tick_acc_ >= ticks_per_step) {
-      held_arp_tick_acc_ -= ticks_per_step;
-
-      const uint8_t note = held_arp_sequence_[held_arp_index_ % held_arp_sequence_.size()];
-      held_arp_index_++;
-
-      // A phase that has fallen behind the clock (ticks stalled, then came
-      // back) would schedule notes whose off time is already past: they
-      // would sound as zero-length clicks. Resume from now instead.
-      if (held_arp_phase_ms_ + interval_ms < static_cast<double>(now_ms))
-        held_arp_phase_ms_ = static_cast<double>(now_ms);
-      const uint64_t sched_ms = static_cast<uint64_t>(held_arp_phase_ms_);
-      scheduler_.schedule(ScheduledEvent{
-          sched_ms, 0, EventType::kNoteOn, note, held_velocity_, 0, kLeadSource, lead_channel_});
-      scheduler_.schedule(ScheduledEvent{
-          sched_ms + static_cast<uint64_t>(gate_ms),
-          0, EventType::kNoteOff, note, 0, 0, kLeadSource, lead_channel_});
-
-      // Advance phase with full double precision — no drift.
-      held_arp_phase_ms_ += interval_ms;
-    }
-    return;
-  }
-
-  // --- Held strum rhythm: pre-schedule hits into the lookahead window ---
-  if (!held_is_strum_rhythm_) return;
-  if (held_rhythm_notes_.empty() || held_rhythm_16th_ms_ == 0) return;
-
-  // Tick-driven: accumulate ticks and advance rhythm position.
-  // 6 MIDI clock ticks = one 16th note (24 PPQ / 4).
-  if (clock.locked && ticks > 0) {
-    held_rhythm_tick_acc_ += ticks;
-    // Recalculate 16th-note duration for note-off timing.
-    float quarter_ms = (60.0f / timing_.bpm()) * 1000.0f;
-    held_rhythm_16th_ms_ = static_cast<uint32_t>(quarter_ms / 4.0f);
-  } else if (clock.locked) {
-    // Synced but no new ticks — nothing to advance.
-    float quarter_ms = (60.0f / timing_.bpm()) * 1000.0f;
-    held_rhythm_16th_ms_ = static_cast<uint32_t>(quarter_ms / 4.0f);
-  }
-
+bool Engine::plays_pattern() const {
+  if (performance_mode_ == PerformanceMode::kArp) return arpeggiator_.enabled();
+  if (performance_mode_ != PerformanceMode::kStrum) return false;
   const auto* pattern = get_rhythm_pattern(performer_.strum_rhythm());
-  if (!pattern || pattern->num_hits == 0) return;
+  return pattern && pattern->num_hits > 0;
+}
 
-  const uint16_t note_len = performer_.note_length_ms();
+// The round of a one-shot arpeggio at the last known tempo, for when no clock
+// runs to plan it on.
+std::vector<NoteEvent> Engine::render_arp_round(const ChordNotes& notes, uint64_t now_ms, uint8_t velocity,
+                                                uint8_t channel) {
+  const uint32_t steps = arp_round(generate_arp_sequence(notes).size());
+  const float tick = 60000.0f / (std::max(1.0f, timing_.bpm()) * kTicksPerBeat);
+  const auto length_ms = static_cast<uint32_t>(
+      std::ceil(tick * static_cast<float>(steps * get_arp_ticks_per_step(arpeggiator_.rate()))));
+  return arpeggiator_.render_arp(notes, timing_.bpm(), now_ms, length_ms, velocity, channel);
+}
 
-  // Likewise for the rhythm: a bar that started more than its own length ago
-  // must not be replayed hit by hit to catch up.
-  const uint64_t bar_ms = static_cast<uint64_t>(pattern->length_16ths) * held_rhythm_16th_ms_;
-  if (held_rhythm_bar_start_ms_ + 2 * bar_ms < now_ms) {
-    held_rhythm_bar_start_ms_ = now_ms;
-    held_rhythm_hit_index_ = 0;
+uint32_t Engine::arp_round(size_t sequence_length) const {
+  return std::min<uint32_t>(static_cast<uint32_t>(sequence_length),
+                            kTicksPerBar / get_arp_ticks_per_step(arpeggiator_.rate()));
+}
+
+bool Engine::plan_arp(uint64_t now_ms, double until) {
+  if (held_arp_sequence_.empty()) return false;
+  const uint16_t step = get_arp_ticks_per_step(arpeggiator_.rate());
+
+  // The main loop stalled for longer than the lookahead: carry on where the
+  // arpeggio would be by now instead of rattling through the steps missed.
+  if (tick_ms(held_next_tick_ + step) < now_ms) {
+    const double missed = std::ceil((tick_now() - held_next_tick_) / step);
+    held_next_tick_ += missed * step;
+    held_arp_index_ += static_cast<size_t>(missed);
   }
 
-  while (true) {
+  while (held_next_tick_ <= until && !held_plan_.ahead.full()) {
+    if (held_one_round_ && held_arp_index_ >= arp_round(held_arp_sequence_.size())) return false;
+    const uint32_t index = static_cast<uint32_t>(held_arp_index_);
+    const uint64_t beat_ms = tick_ms(held_next_tick_ + swing_ticks(index, step));
+    const uint64_t next_ms = tick_ms(held_next_tick_ + step + swing_ticks(index + 1, step));
+    // Humanize moves a step by an eighth of its length at most either way:
+    // steps stay in order, and in rhythm. The first one is the key itself.
+    const uint64_t on_ms =
+        index ? beat_ms + performer_.jitter_ms(static_cast<uint32_t>((next_ms - beat_ms) / 4)) : beat_ms;
+    const uint64_t off_ms = on_ms + std::max<uint64_t>(1, (next_ms - beat_ms) * arpeggiator_.gate_percent() / 100);
+    const uint8_t note = held_arp_sequence_[held_arp_index_ % held_arp_sequence_.size()];
+    const long in_bar = std::lround(held_next_tick_ - held_bar_tick_);
+    const int beat = in_bar % kTicksPerBeat == 0 ? static_cast<int>(in_bar / kTicksPerBeat % 4) : -1;
+    const uint8_t velocity = performer_.play_velocity(held_velocity_, performer_.accents(beat, in_bar / step));
+    const uint32_t strike = next_strike_++;
+    const ScheduledEvent events[] = {
+        {on_ms, 0, EventType::kNoteOn, note, velocity, 0, held_source_, held_channel(), 0, 0, strike, true},
+        {off_ms, 0, EventType::kNoteOff, note, 0, 0, held_source_, held_channel(), 0, 0, strike}};
+    scheduler_.schedule_batch(events, 2);
+    held_plan_.ahead.push_back({held_next_tick_, on_ms, held_arp_index_});
+    held_next_tick_ += step;
+    ++held_arp_index_;
+  }
+  return true;
+}
+
+namespace {
+// The beat of the bar a strum stands for, or -1. A rhythm often leaves the beat
+// itself empty; the strongest strum within a beat is the one that carries it.
+int beat_carried(const RhythmPattern& pattern, size_t index) {
+  const RhythmHit& hit = pattern.hits[index];
+  for (size_t i = 0; i < pattern.num_hits; ++i) {
+    const RhythmHit& other = pattern.hits[i];
+    if (i == index || other.position / 4 != hit.position / 4) continue;
+    if (other.velocity_pct > hit.velocity_pct || (other.velocity_pct == hit.velocity_pct && i < index)) return -1;
+  }
+  return hit.position / 4 % 4;
+}
+}  // namespace
+
+bool Engine::plan_strum(uint64_t now_ms, double until) {
+  const auto* pattern = get_rhythm_pattern(performer_.strum_rhythm());
+  if (!pattern || pattern->num_hits == 0 || held_notes_.empty()) return false;
+  const double bar_ticks = pattern->length_16ths * kTicksPerSixteenth;
+
+  while (!held_plan_.ahead.full()) {
+    if (held_one_round_ && (held_rhythm_hit_index_ >= pattern->num_hits ||
+                            pattern->hits[held_rhythm_hit_index_].position * kTicksPerSixteenth >= kTicksPerBar))
+      return false;
     if (held_rhythm_hit_index_ >= pattern->num_hits) {
-      // Pattern finished — loop back to start.
       held_rhythm_hit_index_ = 0;
-      held_rhythm_bar_start_ms_ += static_cast<uint64_t>(pattern->length_16ths) * held_rhythm_16th_ms_;
+      held_next_tick_ += bar_ticks;
     }
+    const size_t index = held_rhythm_hit_index_;
+    const auto& hit = pattern->hits[index];
+    const double tick = held_next_tick_ + hit.position * kTicksPerSixteenth;
+    if (tick > until) break;
+    ++held_rhythm_hit_index_;
 
-    const auto& hit = pattern->hits[held_rhythm_hit_index_];
-    const uint64_t hit_time = held_rhythm_bar_start_ms_ +
-        static_cast<uint64_t>(hit.position) * held_rhythm_16th_ms_;
+    // Hits missed while the main loop was away stay missed. One that sounded
+    // already, from the pulse or by the clock before this one, is not repeated.
+    const uint64_t hit_ms = tick_ms(tick);
+    if (hit_ms + kLateMs < now_ms || (held_plan_.last_ms && hit_ms < held_plan_.last_ms + kLateMs / 2)) continue;
 
-    if (hit_time > lookahead) break;  // Beyond lookahead window
+    // These notes stop before the next hit, or where the pattern loops.
+    const double next_tick = index + 1 < pattern->num_hits
+        ? held_next_tick_ + pattern->hits[index + 1].position * kTicksPerSixteenth
+        : held_next_tick_ + bar_ticks;
+    const int accent = performer_.accents(beat_carried(*pattern, index), index) ? Performer::kAccent : 0;
+    const uint8_t velocity = static_cast<uint8_t>(
+        std::clamp(static_cast<int>(held_velocity_) * hit.velocity_pct / 100 + accent, 1, 127));
+    HitEvents batch;
+    add_hit(batch, held_notes_, velocity, held_channel(), held_source_, hit_ms, UINT64_MAX,
+            performer_.note_length_ms(), tick_ms(next_tick));
+    auto first = std::min_element(batch.begin(), batch.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) {
+      return a.due_ms < b.due_ms;
+    });
+    first->head = true;
+    const uint64_t due_ms = first->due_ms;
+    scheduler_.schedule_batch(batch.data(), batch.size());
+    held_plan_.ahead.push_back({held_next_tick_, due_ms, index});
+  }
+  return true;
+}
 
-    // Calculate when these notes must stop: before the next hit starts.
-    uint64_t next_hit_time;
-    if (held_rhythm_hit_index_ + 1 < pattern->num_hits) {
-      next_hit_time = held_rhythm_bar_start_ms_ +
-          static_cast<uint64_t>(pattern->hits[held_rhythm_hit_index_ + 1].position) * held_rhythm_16th_ms_;
-    } else {
-      // Last hit in pattern — notes stop at pattern loop point.
-      next_hit_time = held_rhythm_bar_start_ms_ +
-          static_cast<uint64_t>(pattern->length_16ths) * held_rhythm_16th_ms_;
-    }
+// Adds one attack of a chord to `batch` as the performer renders it (strum,
+// roll, humanize), every voice with its own end: `length_ms` after it starts,
+// but not after `end_ms`.
+void Engine::add_hit(HitEvents& batch, const ChordNotes& notes, uint8_t velocity, uint8_t channel,
+                     app::contract::SourceId source, uint64_t hit_ms, uint64_t max_spread_ms,
+                     uint64_t length_ms, uint64_t end_ms) {
+  const auto events = performer_.render_step(notes, velocity, channel);
+  uint64_t spread_ms = 0;
+  for (const auto& ev : events) spread_ms = std::max<uint64_t>(spread_ms, ev.offset_ms);
+  const uint32_t strike = next_strike_++;
+  for (const auto& ev : events) {
+    const uint64_t offset = spread_ms > max_spread_ms ? ev.offset_ms * max_spread_ms / spread_ms : ev.offset_ms;
+    const uint64_t on_ms = hit_ms + offset;
+    // Never before the note's own start: a rolled or strummed voice can begin
+    // after the next hit, and an off that precedes its on is dropped, leaving
+    // that voice sounding until release.
+    const uint64_t off_ms = std::max(on_ms + 1, std::min(on_ms + length_ms, end_ms));
+    batch.push_back({on_ms, 0, EventType::kNoteOn, ev.note, ev.velocity, 0, source, channel, 0, 0, strike});
+    batch.push_back({off_ms, 0, EventType::kNoteOff, ev.note, 0, 0, source, channel, 0, 0, strike});
+  }
+}
 
-    // Scale velocity
-    const uint8_t vel = static_cast<uint8_t>(
-        std::max(1, static_cast<int>(held_velocity_) * hit.velocity_pct / 100));
+void Engine::replan_held() {
+  Planned next;
+  if (!take_back(held_source_, held_plan_, next)) return;
+  held_next_tick_ = next.tick;
+  if (held_is_arp_) held_arp_index_ = next.index;
+  else held_rhythm_hit_index_ = next.index;
+}
 
-    // Render the strum and schedule events
-    auto note_events = performer_.render_step(held_rhythm_notes_, vel, channel_);
-
-    for (const auto& ev : note_events) {
-      const uint64_t on_time = hit_time + ev.offset_ms;
-      // Cap note-off at next hit time to avoid overlapping note-on/off conflicts.
-      // ...but never before the note's own start: a rolled or strummed voice
-      // can begin after the next hit, and an off that precedes its on is
-      // dropped, leaving that voice sounding until release.
-      const uint64_t off_time = std::max(
-          on_time + 1, std::min(on_time + static_cast<uint64_t>(note_len), next_hit_time));
-
-      scheduler_.schedule(ScheduledEvent{on_time, 0, EventType::kNoteOn, ev.note, ev.velocity, 0, kLeadSource, lead_channel_});
-      scheduler_.schedule(ScheduledEvent{off_time, 0, EventType::kNoteOff, ev.note, 0, 0, kLeadSource, lead_channel_});
-    }
-
-    held_rhythm_hit_index_++;
+void Engine::fall_in_held(double from_tick) {
+  if (held_is_arp_) {
+    const uint16_t step = get_arp_ticks_per_step(arpeggiator_.rate());
+    uint32_t count = static_cast<uint32_t>(std::ceil(from_tick / step));
+    // Not within half a step of the last one played.
+    while (tick_ms((count - 0.5) * step) < held_plan_.last_ms) ++count;
+    held_next_tick_ = static_cast<double>(count) * step;
+    held_bar_tick_ = 0.0;
+    if ((count ^ held_arp_index_) & 1u) ++held_arp_index_;  // swing the off-beats, not the beats
+  } else if (held_is_strum_rhythm_) {
+    held_next_tick_ = std::floor(from_tick / kTicksPerBeat) * kTicksPerBeat;
+    held_rhythm_hit_index_ = 0;
   }
 }
 
 void Engine::reset_held_state() {
   held_active_ = false;
+  held_notes_.clear();
+  held_plan_ = Plan{};
   held_is_arp_ = false;
   held_arp_sequence_.clear();
-  held_arp_tick_acc_ = 0;
+  held_arp_index_ = 0;
   held_is_strum_rhythm_ = false;
-  held_rhythm_notes_.clear();
-  held_rhythm_tick_acc_ = 0;
+  held_rhythm_hit_index_ = 0;
+  held_one_round_ = false;
 }
 
 void Engine::set_performance_mode(PerformanceMode mode) {
   // Same rule: re-applying the current mode must not cut a sounding chord.
   if (mode == performance_mode_) return;
-  scheduler_.all_notes_off();
-  reset_held_state();
+  if (!pulse_active()) scheduler_.all_notes_off(kChordSource);
+  release_held();
   performance_mode_ = mode;
 }
 
@@ -715,81 +870,85 @@ void Engine::play_chord(size_t step_index) {
   play_step(now_ms);
 }
 
-void Engine::play_step_held(uint64_t now_ms) {
-  if (!router_ || progression_.steps().empty()) return;
-
-  // Replace only the chord source. Lead/joystick owners have independent lifetimes.
-  scheduler_.all_notes_off(kChordSource);
-
-  const auto& base_step = progression_.steps()[step_index_];
-  ProgressionStep modified_step = modifier_.apply(base_step);
-  auto notes = voice_chord(modified_step);
-
-  held_velocity_ = modified_step.velocity;
+void Engine::begin_held(const ChordNotes& notes, uint8_t velocity, app::contract::SourceId source,
+                        bool one_round) {
+  reset_held_state();
   held_active_ = true;
+  held_source_ = source;
+  held_velocity_ = velocity;
+  held_next_tick_ = tick_now();  // the first step sounds with the key, wherever the beat is
+  held_bar_tick_ = held_next_tick_;
+  held_one_round_ = one_round;
+  held_is_arp_ = plays_pattern() && performance_mode_ == PerformanceMode::kArp;
+  held_is_strum_rhythm_ = plays_pattern() && performance_mode_ == PerformanceMode::kStrum;
+  set_held_chord(notes);
+}
 
-  // Held arpeggio: continuous until release.
-  if (performance_mode_ == PerformanceMode::kArp && arpeggiator_.enabled()) {
-    held_is_arp_ = true;
-    held_arp_sequence_ = generate_arp_sequence(notes);
-    held_arp_index_ = 0;
-    held_arp_phase_ms_ = static_cast<double>(now_ms);
-    // Pre-load accumulator so first note fires immediately in service_held().
-    held_arp_tick_acc_ = get_arp_ticks_per_step(arpeggiator_.rate());
-    // First batch of notes will be pre-scheduled in the next service_held() call.
+void Engine::set_held_chord(const ChordNotes& notes) {
+  held_notes_ = notes;
+  if (held_is_arp_) held_arp_sequence_ = generate_arp_sequence(notes);
+}
+
+// A key is heard at once, whatever the clock does. A pattern plays its first
+// step here; the others wait for their beat.
+void Engine::sound_held() {
+  const uint64_t started_ms = esp_timer_get_time() / 1000;
+  if (held_is_arp_) {
+    plan_arp(started_ms, held_next_tick_);
     return;
   }
-
-  held_is_arp_ = false;
-  held_arp_sequence_.clear();
-
-  // Held strum with rhythm pattern: auto-comping loop.
-  if (performance_mode_ == PerformanceMode::kStrum &&
-      performer_.strum_rhythm() != StrumRhythm::kNone) {
-    const auto* pattern = get_rhythm_pattern(performer_.strum_rhythm());
-    if (pattern && pattern->num_hits > 0) {
-      held_is_strum_rhythm_ = true;
-      held_rhythm_notes_ = notes;
-      held_rhythm_hit_index_ = 0;
-      held_rhythm_tick_acc_ = 0;
-      held_rhythm_bar_start_ms_ = now_ms;
-      float quarter_ms = (60.0f / timing_.bpm()) * 1000.0f;
-      held_rhythm_16th_ms_ = static_cast<uint32_t>(quarter_ms / 4.0f);
-      // First batch of hits will be pre-scheduled in the next service_held() call.
-      return;
+  if (held_is_strum_rhythm_) {
+    double first = held_next_tick_;
+    if (!clock_follows()) {  // nor does it wait out the rest a rhythm may begin with
+      const double rest = get_rhythm_pattern(performer_.strum_rhythm())->hits[0].position * kTicksPerSixteenth;
+      held_next_tick_ -= rest;
+      first = held_next_tick_ + rest;
     }
+    plan_strum(started_ms, first);
+    return;
   }
-
-  held_is_strum_rhythm_ = false;
-  held_rhythm_notes_.clear();
-
-  // Held chord/strum (no rhythm): schedule note-ons only; note-offs come on release.
-  std::vector<NoteEvent> note_events = performer_.render_step(notes, modified_step.velocity, channel_);
+  // Schedule note-ons only; note-offs come on release.
+  const auto note_events = performer_.render_step(held_notes_, held_velocity_, held_channel());
   util::FixedVec<ScheduledEvent, 32> batch;
   for (const auto& ev : note_events) {
-    batch.push_back(ScheduledEvent{now_ms + ev.offset_ms, 0, EventType::kNoteOn, ev.note, ev.velocity, 0,
-                                   kChordSource, channel_});
+    batch.push_back(ScheduledEvent{started_ms + ev.offset_ms, 0, EventType::kNoteOn, ev.note, ev.velocity, 0,
+                                   held_source_, held_channel()});
   }
-  if (!scheduler_.schedule_batch(batch.data(), batch.size())) {
-    scheduler_.invalidate_source(kChordSource);
-    reset_held_state();
-  }
+  if (!scheduler_.schedule_batch(batch.data(), batch.size())) invalidate_source(held_source_);
 }
 
 void Engine::trigger_step(size_t step_index, TriggerMode mode) {
   if (step_index >= progression_.steps().size()) return;
-
+  const bool was_held = held_active_ && held_source_ == kChordSource;
   reset_held_state();
-
   step_index_ = step_index;
   held_step_index_ = step_index;
+  if (!router_) return;
 
-  const uint64_t now_ms = esp_timer_get_time() / 1000;
-  if (mode == TriggerMode::kHeld) {
-    play_step_held(now_ms);
+  const bool pulsing = pulse_running();
+  // One round of a pattern is played on the clock like a held one. With an
+  // external master stopped or silent there is no clock to play it on.
+  const bool one_round = mode == TriggerMode::kOneShot && !pulsing && plays_pattern() && clock_follows();
+  if (mode == TriggerMode::kOneShot && !pulsing && !one_round) {
+    play_step(esp_timer_get_time() / 1000);
   } else {
-    play_step(now_ms);
+    // Replace only the chord source. Lead/joystick owners have independent
+    // lifetimes, and under a pulse the old chord rings on to the next hit.
+    if (!pulsing) scheduler_.all_notes_off(kChordSource);
+    // A single shot has no key whose release would end that chord.
+    else if (mode == TriggerMode::kOneShot && was_held) scheduler_.cut(kChordSource, pulse_first_strike_);
+    failed_sources_.fetch_and(~(1u << kChordSource));  // refusals of the chord before this one
+    const auto notes = strike_voicing(step_index);
+    if (mode == TriggerMode::kHeld || one_round) {
+      begin_held(notes, progression_.steps()[step_index].velocity, kChordSource, one_round);
+      if (!pulsing) sound_held();
+    }
+    if (pulsing) {
+      pulse_step_index_ = step_index;
+      set_pulse_chord(notes);
+    }
   }
+  collect_admission_failures();
 }
 
 void Engine::play_notes(const std::vector<uint8_t>& notes, uint8_t velocity,
@@ -797,81 +956,33 @@ void Engine::play_notes(const std::vector<uint8_t>& notes, uint8_t velocity,
   if (!router_ || notes.empty()) return;
 
   reset_held_state();
-
-  const uint64_t now_ms = esp_timer_get_time() / 1000;
+  scheduler_.all_notes_off(kLeadSource);
 
   if (mode == TriggerMode::kHeld) {
-    scheduler_.all_notes_off(kLeadSource);
-    held_velocity_ = velocity;
-    held_active_ = true;
-
-    if (performance_mode_ == PerformanceMode::kArp && arpeggiator_.enabled()) {
-      held_is_arp_ = true;
-      held_arp_sequence_ = generate_arp_sequence(notes);
-      held_arp_index_ = 0;
-      held_arp_phase_ms_ = static_cast<double>(now_ms);
-      held_arp_tick_acc_ = get_arp_ticks_per_step(arpeggiator_.rate());
-      return;
-    }
-
-    held_is_arp_ = false;
-    held_arp_sequence_.clear();
-
-    if (performance_mode_ == PerformanceMode::kStrum &&
-        performer_.strum_rhythm() != StrumRhythm::kNone) {
-      const auto* pattern = get_rhythm_pattern(performer_.strum_rhythm());
-      if (pattern && pattern->num_hits > 0) {
-        held_is_strum_rhythm_ = true;
-        held_rhythm_notes_ = notes;
-        held_rhythm_hit_index_ = 0;
-        held_rhythm_tick_acc_ = 0;
-        held_rhythm_bar_start_ms_ = now_ms;
-        float quarter_ms = (60.0f / timing_.bpm()) * 1000.0f;
-        held_rhythm_16th_ms_ = static_cast<uint32_t>(quarter_ms / 4.0f);
-        return;
-      }
-    }
-
-    held_is_strum_rhythm_ = false;
-    held_rhythm_notes_.clear();
-
-    std::vector<NoteEvent> note_events = performer_.render_step(notes, velocity, channel_);
-    util::FixedVec<ScheduledEvent, 32> batch;
-    for (const auto& ev : note_events) {
-      batch.push_back(ScheduledEvent{now_ms + ev.offset_ms, 0, EventType::kNoteOn, ev.note, ev.velocity, 0, kLeadSource, lead_channel_});
-    }
-    if (!scheduler_.schedule_batch(batch.data(), batch.size())) {
-      scheduler_.invalidate_source(kLeadSource);
-      reset_held_state();
-    }
+    begin_held(notes, velocity, kLeadSource);
+    sound_held();
+    collect_admission_failures();
     return;
   }
 
   // OneShot mode.
-  scheduler_.all_notes_off(kLeadSource);
-
-  std::vector<NoteEvent> note_events;
-  uint16_t note_len = performer_.note_length_ms();
-
-  if (performance_mode_ == PerformanceMode::kArp && arpeggiator_.enabled()) {
-    note_events = arpeggiator_.render_arp(notes, timing_.bpm(), now_ms,
-                                          step_interval_ms_, velocity, channel_);
-  } else {
-    note_events = performer_.render_step(notes, velocity, channel_);
+  if (plays_pattern() && clock_follows()) {
+    begin_held(notes, velocity, kLeadSource, true);
+    sound_held();
+    return;
   }
-
-  util::FixedVec<ScheduledEvent, 32> batch;
+  const uint64_t now_ms = esp_timer_get_time() / 1000;
+  const uint16_t note_len = performer_.note_length_ms();
+  util::FixedVec<ScheduledEvent, 2 * kMaxChordNotes> batch;
   if (performance_mode_ == PerformanceMode::kArp && arpeggiator_.enabled()) {
     // render_arp embeds gate-timed note-offs (velocity==0); dispatch directly.
-    for (const auto& ev : note_events) {
-      if (ev.velocity > 0) {
-        batch.push_back(ScheduledEvent{now_ms + ev.offset_ms, 0, EventType::kNoteOn, ev.note, ev.velocity, 0, kLeadSource, lead_channel_});
-      } else {
-        batch.push_back(ScheduledEvent{now_ms + ev.offset_ms, 0, EventType::kNoteOff, ev.note, 0, 0, kLeadSource, lead_channel_});
-      }
+    for (const auto& ev : render_arp_round(notes, now_ms, velocity, lead_channel_)) {
+      batch.push_back(ScheduledEvent{now_ms + ev.offset_ms, 0,
+                                     ev.velocity > 0 ? EventType::kNoteOn : EventType::kNoteOff, ev.note,
+                                     ev.velocity, 0, kLeadSource, lead_channel_});
     }
   } else {
-    for (const auto& ev : note_events) {
+    for (const auto& ev : performer_.render_step(notes, velocity, lead_channel_)) {
       batch.push_back(ScheduledEvent{now_ms + ev.offset_ms, 0, EventType::kNoteOn, ev.note, ev.velocity, 0, kLeadSource, lead_channel_});
       batch.push_back(ScheduledEvent{now_ms + ev.offset_ms + note_len, 0, EventType::kNoteOff, ev.note, 0, 0, kLeadSource, lead_channel_});
     }
@@ -882,8 +993,11 @@ void Engine::play_notes(const std::vector<uint8_t>& notes, uint8_t velocity,
 
 void Engine::release_held() {
   if (!held_active_) return;
+  const auto source = held_source_;
   reset_held_state();
-  all_notes_off();
+  // Under a pulse only what the key itself left ringing ends.
+  if (pulse_active() && source == kChordSource) scheduler_.cut(kChordSource, pulse_first_strike_);
+  else scheduler_.all_notes_off(source);
 }
 
 }  // namespace engine

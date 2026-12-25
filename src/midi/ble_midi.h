@@ -1,6 +1,7 @@
 #pragma once
 
-#include "midi/router.h"
+#include "midi/recovering_sink.h"
+#include <atomic>
 #include <stdint.h>
 
 namespace engine { class MidiClock; }
@@ -9,7 +10,7 @@ struct ble_gap_event;
 
 namespace midi {
 
-class BleMidi : public TransportSink {
+class BleMidi : public RecoveringSink {
  public:
   explicit BleMidi(Router& router);
   ~BleMidi();
@@ -24,40 +25,27 @@ class BleMidi : public TransportSink {
   bool is_connected() const { return connected_; }
   bool is_available() const override { return enabled_ && connected_; }
   app::contract::TransportState transport_state() const override;
-  app::contract::SendResult last_delivery_result() const override { return last_result_; }
 
   void set_own_addr_type(uint8_t type) { own_addr_type_ = type; }
 
-  void send_note_on(uint8_t channel, uint8_t note, uint8_t velocity) override;
-  void send_note_off(uint8_t channel, uint8_t note, uint8_t velocity) override;
-  void send_pitch_bend(uint8_t channel, int16_t value) override;
-  void send_control_change(uint8_t channel, uint8_t controller, uint8_t value) override;
-  void send_channel_pressure(uint8_t channel, uint8_t value) override;
-
- private:
-  bool send_midi_packet(const uint8_t* data, size_t len);
-
- public:
   void start_advertising();  // Exposed for callbacks
 
  private:
+  bool link_ready() const override { return initialized_ && enabled_ && connected_ && subscribed_; }
+  bool write_message(const uint8_t* message, size_t size) override;
   static int gap_event_callback(struct ble_gap_event* event, void* arg);
   static void nimble_host_task(void* param);
 
-  void send_panic();
-
   Router& router_;
   engine::MidiClock* midi_clock_ = nullptr;
+  // Written by the NimBLE host task, read by whoever sends.
+  std::atomic<bool> connected_{false};
+  std::atomic<bool> subscribed_{false};
   bool enabled_ = false;
-  bool connected_ = false;
   bool initialized_ = false;
-  bool subscribed_ = false;
-  bool needs_panic_ = false;
-  uint8_t panic_step_ = 0;
   uint8_t own_addr_type_ = 0;
   uint16_t conn_handle_ = 0;
   uint16_t midi_char_val_handle_ = 0;
-  app::contract::SendResult last_result_ = app::contract::SendResult::Disconnected;
   char device_name_[32] = "ChordESP32";
 };
 
