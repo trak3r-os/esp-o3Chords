@@ -27,7 +27,14 @@ python3 enclosure/tools/render_stl.py                       # refresh the README
 
 ## OLED mount
 
-The left lid is dimensioned for a 128×64 SSD1315 module:
+> **Not for the module with the encoder yet.** The left lid was drawn for a bare
+> 0.96" OLED. The 1.3" OLED + encoder module of the
+> [parts list](../README.md#hardware) measures about 65.2 × 35.1 mm, and the left
+> compartment is 64 mm wide inside. The case has to grow, and the lid needs
+> openings for the bigger screen, the encoder and the two buttons. The base's
+> joystick mount and the keypad lid stay as they are.
+
+The left lid is dimensioned for a bare 128×64 SSD1315 board:
 
 | Measure | Value |
 |---------|-------|

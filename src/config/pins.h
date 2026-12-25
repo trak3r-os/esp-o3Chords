@@ -8,7 +8,7 @@
 // Change these constants to match your wiring.
 namespace config {
 
-// OLED SSD1315 I2C
+// Screen of the OLED + encoder module (SH1106 or SSD1306), I2C
 static constexpr i2c_port_t kI2cPort = I2C_NUM_0;
 static constexpr gpio_num_t kI2cSda = GPIO_NUM_8;
 static constexpr gpio_num_t kI2cScl = GPIO_NUM_9;
@@ -32,12 +32,13 @@ static constexpr gpio_num_t kKeypadRows[4] = {GPIO_NUM_10, GPIO_NUM_11, GPIO_NUM
 static constexpr gpio_num_t kKeypadCols[4] = {GPIO_NUM_15, GPIO_NUM_16, GPIO_NUM_17, GPIO_NUM_18};
 
 // Rotary encoder, active-low switch, common terminal wired to GND.
+// The module labels these TRA, TRB and PSH.
 static constexpr gpio_num_t kRotaryPinA = GPIO_NUM_4;
 static constexpr gpio_num_t kRotaryPinB = GPIO_NUM_5;
 static constexpr gpio_num_t kRotaryPinSw = GPIO_NUM_6;
 static constexpr bool kRotaryInvert = false;
 
-// Dedicated UI buttons, active-low, common terminal wired to GND.
+// CON and BAK buttons of the module, active-low, common terminal wired to GND.
 static constexpr gpio_num_t kUiButton1 = GPIO_NUM_7;
 static constexpr gpio_num_t kUiButton2 = GPIO_NUM_14;
 

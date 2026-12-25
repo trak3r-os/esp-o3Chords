@@ -63,8 +63,8 @@ DAW, soft synth or hardware module.
 
 ## Quick start
 
-1. **Build the hardware.** An ESP32-S3 DevKitC-1 plus a keypad, joystick,
-   encoder, two buttons and an SSD1315 OLED. See [Hardware](#hardware).
+1. **Build the hardware.** An ESP32-S3 DevKitC-1, a keypad, a joystick and an
+   OLED module with the rotary encoder built in. See [Hardware](#hardware).
 2. **Flash the firmware.**
    ```bash
    pio run -e esp32s3 -t upload
@@ -87,33 +87,35 @@ everything else.
 | Component | Part |
 |-----------|------|
 | MCU | ESP32-S3 DevKitC-1 |
-| Display | SSD1315 128×64 OLED, I²C address 0x3C |
+| Screen and encoder | One module: 1.3" 128×64 OLED (SH1106, I²C address 0x3C), EC11 rotary encoder with push switch, and the CON (confirm) and BAK (back) buttons |
 | Keypad | 4×4 matrix, 16 keys |
 | Joystick | Two-axis analog stick. A push switch is not needed: the encoder does its job |
-| Encoder | Rotary encoder with push switch |
-| Buttons | Two momentary buttons: CON (confirm) and BAK (back) |
 
 Pin map, from [`src/config/pins.h`](src/config/pins.h):
 
 | Signal | GPIO |
 |--------|------|
-| I²C SDA / SCL (OLED) | 8 / 9 |
+| Module SDA / SCL (screen) | 8 / 9 |
+| Module TRA / TRB / PSH (encoder A / B / push) | 4 / 5 / 6 |
+| Module CON / BAK (buttons) | 7 / 14 |
 | Joystick X / Y (ADC1 CH0 / CH1) | 1 / 2 |
 | Keypad rows | 10, 11, 12, 13 |
 | Keypad columns | 15, 16, 17, 18 |
-| Encoder A / B / push | 4 / 5 / 6 |
-| CON button | 7 |
-| BAK button | 14 |
 
 > Power everything from 3.3 V. ESP32-S3 GPIOs are not 5 V tolerant.
 
-> **Display offset.** `src/main.cpp` sets `col_offset = 2`, which suits SH1106
-> modules (1.3"). If the picture on your SSD1306 or SSD1315 module (0.96") is
-> shifted by two pixels, set it to 0.
+> **Display offset.** `src/main.cpp` sets `col_offset = 2`, which suits the
+> SH1106 of the 1.3" module. The same module also comes with a 0.96" SSD1306
+> screen: for that one, or for an SSD1315, set both lines to 0. Otherwise the
+> picture is shifted by two pixels.
+
+> **Separate parts** work as well: a 128×64 I²C OLED, an encoder with push
+> switch and two buttons, wired to the same pins.
 
 A printable enclosure (CadQuery source and STL exports) is in
 [`enclosure/`](enclosure/): a base with a USB-C opening, a left lid for the
-joystick and OLED, and a right lid for the keypad.
+joystick and OLED, and a right lid for the keypad. The left lid was drawn for a
+bare 0.96" OLED and [does not fit the module yet](enclosure/README.md#oled-mount).
 
 | Exploded view | Lids, top view |
 |:---:|:---:|
