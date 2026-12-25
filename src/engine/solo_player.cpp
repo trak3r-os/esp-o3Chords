@@ -625,10 +625,11 @@ SoloStep SoloPlayer::next(const SoloControl& control, uint16_t tick_in_bar) {
     level_ = static_cast<uint8_t>(taste.level_left + busy * (taste.level_right - taste.level_left));
   }
 
-  low_ = static_cast<int16_t>(std::max(1, control.center - 24));
-  high_ = static_cast<int16_t>(std::min(127, control.center + 24));
-  const int32_t home = (control.center << 8) + static_cast<int32_t>(clamp_unit(control.y, -1.0f) * 18 * 256);
-  if (opening) register_q8_ = control.center << 8;
+  const int center = std::min<int>(control.center, 127);
+  low_ = static_cast<int16_t>(std::max(1, center - 24));
+  high_ = static_cast<int16_t>(std::min(127, center + 24));
+  const int32_t home = (center << 8) + static_cast<int32_t>(clamp_unit(control.y, -1.0f) * 18 * 256);
+  if (opening) register_q8_ = center << 8;
   register_q8_ += std::clamp<int32_t>(home - register_q8_, -64 * len, 64 * len);  // six semitones per beat
 
   if (opening || tick <= last_tick_) begin_bar(style);

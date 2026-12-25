@@ -22,6 +22,9 @@ include_directories(
     ${SRC_DIR}           # project source headers
 )
 
+# libstdc++ checks bounds and arguments, as newer compilers do on their own in
+# unoptimized builds.
+add_compile_definitions(_GLIBCXX_ASSERTIONS)
 add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
 
 # ---------------------------------------------------------------------------
