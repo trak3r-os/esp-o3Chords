@@ -172,6 +172,6 @@ currently 52 suites, ~1,000 tests, all green. Start here:
 - Repeat with plain chords runs on Duration, not on the clock.
 - `main.cpp` sets `col_offset = 2` for an SH1106 panel; an SSD1306/SSD1315
   needs 0.
-- Nothing of the current version has been verified on hardware: timing, key
-  debounce, USB and BLE, OLED legibility, the feel of the stick, saving to real
-  flash. Work through `docs/hardware-checklist.md`.
+- The native suite cannot see timing, key debounce, USB and BLE, OLED
+  legibility, the feel of the stick or saving to real flash. After a change to
+  any of them, work through `docs/hardware-checklist.md` on a board.
