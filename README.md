@@ -114,8 +114,8 @@ Pin map, from [`src/config/pins.h`](src/config/pins.h):
 
 A printable case for these parts (CadQuery source, STL and STEP) is in
 [`enclosure/`](enclosure/): a base with a USB-C opening, a control panel for the
-screen module and the joystick, and a panel for the keypad. It has not been
-printed yet, so [print the fit test first](enclosure/README.md).
+screen module and the joystick, and a panel for the keypad. [Print the fit test
+first](enclosure/README.md).
 
 | Exploded view | Control panel |
 |:---:|:---:|

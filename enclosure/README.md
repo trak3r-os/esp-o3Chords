@@ -4,8 +4,7 @@ A 3D-printable case for the parts of the [parts list](../README.md#hardware),
 modelled in [CadQuery](https://cadquery.readthedocs.io). Outside it measures
 169 × 120 × 56 mm.
 
-> **Not printed yet.** The case has been checked in CAD against simple models of
-> the parts. Print `fit_test` first and try your screen module on it.
+> Print `fit_test` first and try your screen module on it.
 
 | Part | Print | What it holds |
 |------|:-----:|------|
