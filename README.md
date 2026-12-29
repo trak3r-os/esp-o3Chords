@@ -230,16 +230,20 @@ a systematic check use the [hardware checklist](docs/hardware-checklist.md).
 
 ---
 
-<!-- o3chords: the nine notes -->
-## One note of a chord
+<!-- o3chords: the nine projects -->
+## More from o3chords.com
 
-Every project at [o3chords.com](https://o3chords.com/) is a note, and three notes make a chord. o3Chords is the C of C major.
+This is one of nine projects for music and light. Each has a page at [o3chords.com](https://o3chords.com/) where you can see it, hear it or play it:
 
-| Chord | | | |
-|---|---|---|---|
-| **C major** | **C** · **o3Chords**<br>a chord instrument you build | **E** · [rpi-audio](https://o3chords.com/rpi-audio/)<br>a USB audio box on a Raspberry Pi 5 | **G** · [zero-synth](https://o3chords.com/zero-synth/)<br>a synth on a Raspberry Pi Zero |
-| **F major** | **F** · [track3r-os](https://o3chords.com/track3r-os/)<br>firmware for the Polyend Tracker | **A** · [o3-303](https://o3chords.com/o3-303/)<br>the Tracker as an acid bass machine | **C** · [o3-voc03er](https://o3chords.com/o3-voc03er/)<br>the Tracker as a vocoder |
-| **G major** | **B** · [o3-sdk](https://o3chords.com/o3-sdk/)<br>the kit to write your own | **D** · [ScratchTJ](https://o3chords.com/scratchtj/)<br>a scratch deck you can print | **G** · [KuboShow](https://o3chords.com/kuboshow/)<br>live visuals and projection mapping |
+- **o3Chords**: a chord controller you build (this one)
+- [rpi-audio](https://o3chords.com/rpi-audio/): a USB audio hub on a Raspberry Pi 5 or 4
+- [zero-synth](https://o3chords.com/zero-synth/): a synthesizer on a Raspberry Pi Zero
+- [track3r-os](https://o3chords.com/track3r-os/): firmware for the Polyend Tracker
+- [o3-303](https://o3chords.com/o3-303/): the Tracker as an acid bass machine
+- [o3-voc03er](https://o3chords.com/o3-voc03er/): the Tracker as a vocoder
+- [o3-sdk](https://o3chords.com/o3-sdk/): the kit to write your own Tracker instrument
+- [ScratchTJ](https://o3chords.com/scratchtj/): a scratch turntable you can print
+- [KuboShow](https://o3chords.com/kuboshow/): live visuals and projection mapping
 
 ## License
 
