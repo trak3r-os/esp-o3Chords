@@ -1,3 +1,4 @@
+#include "app/autosave.h"
 #include "app/state.h"
 #include "app/types.h"
 #include "app/joystick_state.h"
@@ -25,6 +26,7 @@
 #include "ui/production_render.h"
 #include "app/version.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -75,8 +77,20 @@ using ui::ProductionRenderCtx;
 using ui::render_production_screen;
 
 static uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+
+// Pace of the main loop. A pass scans the keys and advances the engine, so its
+// length is what a key press waits for; everything slower has its own interval.
+static constexpr uint32_t kPassMs = 2;
+static constexpr uint32_t kJoystickMs = 10;    // its filter and gestures count samples
+static constexpr uint32_t kFrameMs = 55;       // moving screens, about 18 a second
+static constexpr uint32_t kKeepaliveMs = 1000; // screens where nothing happened
+
+// Display faults: a refused transfer is retried after a pause that grows, and
+// the bus and the panel are set up again only when that keeps failing.
+static constexpr uint8_t kOledMaxFailures = 8;
 static constexpr uint32_t kOledRetryMs = 5000;
 
+#ifndef O3CHORDS_KEYPAD_TEST
 class RouterLedgerSink final : public engine::NoteLedgerSink {
  public:
   explicit RouterLedgerSink(Router& router) : router_(router) {}
@@ -89,9 +103,10 @@ class RouterLedgerSink final : public engine::NoteLedgerSink {
  private:
   Router& router_;
 };
+#endif
 
 static bool draw_oled_boot(OledSsd13xx& oled) {
-  return ui::render_boot_screen(oled);
+  return ui::render_boot_screen(oled) && oled.finish();
 }
 
 static bool begin_oled_with_fallback(OledSsd13xx& oled, OledConfig& cfg, bool show_boot = true) {
@@ -111,6 +126,7 @@ static bool begin_oled_with_fallback(OledSsd13xx& oled, OledConfig& cfg, bool sh
   return false;
 }
 
+#ifndef O3CHORDS_KEYPAD_TEST
 // Reboot into ESP32-S3 USB download mode (DFU).
 // Shows a message on the OLED if available, then sets the ROM bootloader
 // flag and restarts.  Never returns.
@@ -118,17 +134,15 @@ static bool begin_oled_with_fallback(OledSsd13xx& oled, OledConfig& cfg, bool sh
   static const char* TAG = "DFU";
   ESP_LOGW(TAG, "Rebooting into USB download mode...");
   if (oled_ok) {
-    oled.clear();
-    oled.draw_text_line(0, "o3CHORDS");
-    oled.draw_text_line(1, "DFU MODE");
-    oled.draw_text_line(2, "RELEASING...");
-    oled.flush();
+    ui::render_notice_screen(oled, "USB update", "FLASH FROM A COMPUTER");
+    oled.finish();
   }
   vTaskDelay(pdMS_TO_TICKS(600));
   REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
   esp_restart();
   while (true) {}  // unreachable — silences [[noreturn]] warning
 }
+#endif
 
 static void recover_i2c_lines(gpio_num_t sda, gpio_num_t scl) {
   gpio_config_t conf = {};
@@ -203,10 +217,10 @@ extern "C" void app_main(void) {
   }
   keypad.begin(kp_cfg);
 
-  ESP_LOGI(TAG, "Keypad pins rows=%d,%d,%d,%d cols=%d,%d,%d,%d (debounce=%ums settle=%uus)",
+  ESP_LOGI(TAG, "Keypad pins rows=%d,%d,%d,%d cols=%d,%d,%d,%d (press=%ums release=%ums settle=%uus)",
            (int)kp_cfg.rows[0], (int)kp_cfg.rows[1], (int)kp_cfg.rows[2], (int)kp_cfg.rows[3],
            (int)kp_cfg.cols[0], (int)kp_cfg.cols[1], (int)kp_cfg.cols[2], (int)kp_cfg.cols[3],
-           (unsigned)kp_cfg.debounce_ms, (unsigned)kp_cfg.settle_us);
+           (unsigned)kp_cfg.press_ms, (unsigned)kp_cfg.release_ms, (unsigned)kp_cfg.settle_us);
   ESP_LOGI(TAG, "Index map: [1 2 3 A]=0..3 [4 5 6 B]=4..7 [7 8 9 C]=8..11 [* 0 # D]=12..15");
 
   std::vector<KeypadEvent> events;
@@ -255,7 +269,9 @@ extern "C" void app_main(void) {
                c0, c1, c2, c3);
     }
 
-    if (oled_ok && (t - last_oled) > 50) {
+    if (oled_ok && oled.busy()) {
+      oled.service();
+    } else if (oled_ok && (t - last_oled) > 50) {
       oled.clear();
 
       char line[64];
@@ -282,7 +298,7 @@ extern "C" void app_main(void) {
       last_oled = t;
     }
 
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(kPassMs));
   }
 #else
 
@@ -313,24 +329,24 @@ extern "C" void app_main(void) {
   recover_i2c_lines(i2c_cfg.sda, i2c_cfg.scl);
   i2c.begin(i2c_cfg);
 
-  // I2C scan: log every address that ACKs so we can see what's really on the bus.
-  ESP_LOGI(TAG, "I2C scan begin...");
-  int i2c_found = 0;
-  for (uint8_t a = 1; a < 127; ++a) {
-    uint8_t dummy = 0;
-    if (i2c_master_write_to_device(i2c.port(), a, &dummy, 1, pdMS_TO_TICKS(10)) == ESP_OK) {
-      ESP_LOGI(TAG, "I2C device found at 0x%02X", a);
-      ++i2c_found;
-    }
-  }
-  ESP_LOGI(TAG, "I2C scan done, %d device(s) found", i2c_found);
-
   static OledSsd13xx oled;
   OledConfig oled_cfg;
   oled_cfg.port = i2c.port();
   oled_cfg.addr = config::kOledI2cAddr;
   oled_cfg.col_offset = 2;  // SH1106 (1.3") offset; set to 0 for SSD1306/SSD1315 (0.96")
   bool oled_ok = begin_oled_with_fallback(oled, oled_cfg);
+  if (!oled_ok) {
+    // Log every address that ACKs so we can see what's really on the bus.
+    int i2c_found = 0;
+    for (uint8_t a = 1; a < 127; ++a) {
+      uint8_t dummy = 0;
+      if (i2c_master_write_to_device(i2c.port(), a, &dummy, 1, pdMS_TO_TICKS(10)) == ESP_OK) {
+        ESP_LOGI(TAG, "I2C device found at 0x%02X", a);
+        ++i2c_found;
+      }
+    }
+    ESP_LOGW(TAG, "No display; I2C scan found %d device(s)", i2c_found);
+  }
   uint32_t last_oled_init_try = now_ms();
 
   // Keypad
@@ -436,18 +452,6 @@ extern "C" void app_main(void) {
   }
   engine.set_route_mask(router.active_route_mask());
 
-  // Tell receiving synth to use the configured pitch bend range (RPN 0x0000).
-  {
-    const uint8_t br = app_state.settings().bend_range_semitones;
-    for (uint8_t ch : {app_state.settings().midi_channel,
-                       app_state.settings().midi_channel_joy}) {
-      router.control_change(ch, 101, 0);   // RPN MSB
-      router.control_change(ch, 100, 0);   // RPN LSB
-      router.control_change(ch, 6, br);    // Data Entry MSB = semitones
-      router.control_change(ch, 38, 0);    // Data Entry LSB = 0 cents
-    }
-  }
-
   // Input runtime
   static JoystickState js;
   UiNavState nav;
@@ -482,8 +486,38 @@ extern "C" void app_main(void) {
   };
 
   app::prod::begin(prod_ui, ctx);
-  uint32_t last_save_attempt = 0;
-  uint8_t oled_transfer_failures = 0;
+  app::Autosave autosave;
+  uint32_t last_joystick = 0;
+  bool calibrating = false;
+  uint8_t oled_failures = 0;
+  uint32_t oled_hold_until = 0;
+
+  // The receivers that already know the bend range.
+  uint8_t informed_links = 0;
+
+  const auto save_settings = [&] {
+    auto snapshot = app_state.config();
+    snapshot.revision = nav.settings_revision;
+    const auto status = storage.save_config(snapshot).status;
+    if (status == app::contract::SaveStatus::Saved) {
+      nav.settings_dirty = false;
+      autosave.saved();
+    } else if (status == app::contract::SaveStatus::Unsupported) {
+      // Blocked (see Storage::writes_blocked): retrying cannot succeed. Drop
+      // it; the System screen says so and Restore defaults clears it.
+      nav.settings_dirty = false;
+      ESP_LOGW(TAG, "Settings not saved: stored settings are unreadable; use System > Restore defaults");
+    } else {
+      autosave.failed(now_ms());
+      ESP_LOGW(TAG, "Config save failed; will retry (%u)", static_cast<unsigned>(status));
+    }
+  };
+  // Restarting must neither lose the last edit nor leave notes ringing.
+  const auto prepare_restart = [&] {
+    engine.all_notes_off();
+    note_ledger.panic();
+    if (nav.settings_dirty) save_settings();
+  };
 
   while (true) {
     const uint32_t t = now_ms();
@@ -491,8 +525,6 @@ extern "C" void app_main(void) {
 
     // Keypad events
     keypad.poll(events);
-    const uint16_t raw = keypad.raw_mask();
-    (void)raw;
     app::prod::process_keypad_events(ctx, prod_ui, events);
 
     // Rotary encoder events
@@ -528,24 +560,29 @@ extern "C" void app_main(void) {
     }
 
     // Joystick
-    if (prod_ui.calibration_open) {
-      if (prod_ui.calibration_requested) {
-        prod_ui.calibration_requested = false;
-        joystick.start_calibration();
-        prod_ui.calibration_result = drivers::CalibrationResult::Sampling;
-      }
-      if (prod_ui.calibration_result == drivers::CalibrationResult::Sampling) {
-        prod_ui.calibration_result = joystick.poll_calibration(prod_ui.calibration_progress);
+    if (t - last_joystick >= kJoystickMs) {
+      last_joystick += kJoystickMs;  // evenly spaced, however long a pass takes
+      if (t - last_joystick >= kJoystickMs) last_joystick = t;
+      if (prod_ui.calibration_open) {
+        // From here on the stick moves without playing: let go of what it holds.
+        if (!calibrating) app::suspend_joystick(ctx);
+        if (prod_ui.calibration_requested) {
+          prod_ui.calibration_requested = false;
+          joystick.start_calibration();
+          prod_ui.calibration_result = drivers::CalibrationResult::Sampling;
+        }
+        if (prod_ui.calibration_result == drivers::CalibrationResult::Sampling)
+          prod_ui.calibration_result = joystick.poll_calibration(prod_ui.calibration_progress);
+        prod_ui.calibration_x = joystick.center_x();
+        prod_ui.calibration_y = joystick.center_y();
+        prod_ui.calibration_zone = joystick.neutral_zone();
+        joystick.get_xy(js.raw_x, js.raw_y);
         nav.dirty = true;
+      } else {
+        joystick.cancel_calibration();
+        process_joystick(ctx, joystick, joy_cfg);
       }
-      prod_ui.calibration_x = joystick.center_x();
-      prod_ui.calibration_y = joystick.center_y();
-      prod_ui.calibration_zone = joystick.neutral_zone();
-      joystick.get_xy(js.raw_x, js.raw_y);
-      nav.dirty = true;
-    } else {
-      joystick.cancel_calibration();
-      process_joystick(ctx, joystick, joy_cfg);
+      calibrating = prod_ui.calibration_open;
     }
 
     // Repeat mode: auto-retrigger chord while held
@@ -560,16 +597,16 @@ extern "C" void app_main(void) {
 
     // DFU reboot requested from system menu (confirmed by user)
     if (prod_ui.dfu_reboot_pending) {
+      prepare_restart();
       reboot_to_dfu(oled, oled_ok);
     }
 
     // Plain reboot requested from system menu (confirmed by user)
     if (prod_ui.reboot_pending) {
+      prepare_restart();
       if (oled_ok) {
-        oled.clear();
-        oled.draw_text_line(0, "o3CHORDS");
-        oled.draw_text_line(1, "RESTARTING...");
-        oled.flush();
+        ui::render_notice_screen(oled, "Restarting", "ONE MOMENT");
+        oled.finish();
       }
       vTaskDelay(pdMS_TO_TICKS(600));
       esp_restart();
@@ -586,78 +623,79 @@ extern "C" void app_main(void) {
     usb.loop();
     usb_host.loop();
 
+    // Whoever has just connected learns how far a bend goes (commit_config()
+    // tells everybody when that changes). A link that is only catching up has
+    // not forgotten it.
+    uint8_t links = 0, connected = 0;
+    const midi::TransportSink* const transports[] = {&ble, &usb, &usb_host};
+    for (uint8_t i = 0; i < 3; ++i) {
+      const auto state = transports[i]->transport_state();
+      if (state == app::contract::TransportState::Connected) connected |= static_cast<uint8_t>(1u << i);
+      if (state == app::contract::TransportState::Connected ||
+          state == app::contract::TransportState::Recovering) links |= static_cast<uint8_t>(1u << i);
+    }
+    informed_links &= links;
+    if (connected & ~informed_links) {
+      app::send_bend_range(ctx);
+      informed_links |= connected;
+    }
+
     // Reset is the user's decision to replace whatever is stored, including
     // settings this firmware could not read.
     if (prod_ui.storage_overwrite_requested) {
       prod_ui.storage_overwrite_requested = false;
       storage.allow_overwrite();
     }
-    prod_ui.storage_blocked = storage.writes_blocked();
+    prod_ui.storage_blocked = storage.writes_blocked() || autosave.failing();
+    prod_ui.usb_host = app::prod::link_status(usb_host);
 
-    // Persist settings after short idle
-    if (nav.settings_dirty && (t - nav.last_settings_change) > 1000 &&
-        (t - last_save_attempt) > 1000) {
-      last_save_attempt = t;
-      const uint32_t save_revision = nav.settings_revision;
-      auto snapshot = app_state.config();
-      snapshot.revision = save_revision;
-      const auto save_result = storage.save_config(snapshot);
-      if (save_result.status == app::contract::SaveStatus::Saved &&
-          nav.settings_revision == save_revision) {
-        nav.settings_dirty = false;
-      } else if (save_result.status == app::contract::SaveStatus::Unsupported) {
-        // Blocked (see Storage::writes_blocked): retrying every second cannot
-        // succeed. Drop it; the System screen says NO SAVE and Reset clears it.
-        nav.settings_dirty = false;
-        ESP_LOGW(TAG, "Settings not saved: stored settings are unreadable; use System > Reset");
-      } else {
-        ESP_LOGW(TAG, "Config save failed or became stale; retry pending (%u)",
-                 static_cast<unsigned>(save_result.status));
-      }
-    }
+    const bool sounding = nav.holding || engine.held_active() || note_ledger.active_voices() != 0;
+    if (autosave.due(now_ms(), nav.settings_dirty, nav.last_settings_change, sounding)) save_settings();
 
-    // A display missing at boot is retried without disturbing normal runtime.
-    const uint32_t oled_retry_ms = oled_transfer_failures == 3 ? 250 : kOledRetryMs;
-    if (!oled_ok && (t - last_oled_init_try) > oled_retry_ms) {
-      last_oled_init_try = t;
-      i2c.reset();
-      recover_i2c_lines(i2c_cfg.sda, i2c_cfg.scl);
-      i2c.begin(i2c_cfg);
-      oled_ok = begin_oled_with_fallback(oled, oled_cfg, false);
-      oled_transfer_failures = oled_ok ? 0 : 4;
-      nav.dirty = true;
-    }
-
-    // Refresh the joystick scope at ~20Hz, including motion within a sector.
-    // Other screens use dirty updates and a slow status keepalive.
-    const bool ui_due = (t - nav.last_ui) > 50;
-    const bool ui_keepalive = (t - nav.last_ui) > 1000;
-    if (oled_ok && ui_due && (nav.dirty || ui_keepalive || (prod_ui.joystick_mode &&
-        prod_ui.navigation_mode == app::contract::NavigationMode::Play))) {
-      const ProductionRenderCtx rctx { ctx, prod_ui };
-      if (!render_production_screen(oled, rctx)) {
-        // A transient NACK must not erase the screen and stall it for five
-        // seconds. flush() invalidates the frame and restores addressing
-        // before the next refresh retransmits all pages.
-        nav.last_ui = now_ms();
+    // Display. A missing one is looked for now and then without disturbing the
+    // rest; a working one gets one slice of the current picture per pass, and
+    // the next picture is only drawn when that one is complete.
+    if (!oled_ok) {
+      if (t - last_oled_init_try > kOledRetryMs) {
+        last_oled_init_try = t;
+        i2c.reset();
+        recover_i2c_lines(i2c_cfg.sda, i2c_cfg.scl);
+        i2c.begin(i2c_cfg);
+        oled_ok = begin_oled_with_fallback(oled, oled_cfg, false);
         nav.dirty = true;
-        if (oled_transfer_failures < 0xFF) ++oled_transfer_failures;
-        // Do not run the controller's init sequence after a transient NACK:
-        // it begins with DISPLAY OFF, so a second failure halfway through can
-        // leave an otherwise healthy OLED permanently black. flush() already
-        // invalidates its cache and performs a complete recovery frame on the
-        // next attempt while the rest of the firmware remains responsive.
-        ESP_LOGW(TAG, "OLED transfer failure; retrying without display reset");
-        vTaskDelay(pdMS_TO_TICKS(10));
-        continue;
       }
-      // Start the interval after the transfer, which can exceed 50ms at 100kHz.
-      oled_transfer_failures = 0;
-      nav.last_ui = now_ms();
-      nav.dirty = false;
+    } else if (static_cast<int32_t>(t - oled_hold_until) < 0) {
+      // Pausing after a refused transfer.
+    } else if (oled.busy()) {
+      if (oled.service()) {
+        if (!oled.busy()) oled_failures = 0;
+      } else {
+        // Not the init sequence at once: it starts by switching the panel off,
+        // so failing halfway would turn a passing glitch into a dark screen.
+        ++oled_failures;
+        oled_hold_until = t + std::min<uint32_t>(50u << std::min<uint8_t>(oled_failures - 1, 4), 500u);
+        if (oled_failures >= kOledMaxFailures) {
+          ESP_LOGW(TAG, "OLED keeps refusing transfers; setting up the bus again");
+          oled_ok = false;
+          oled_failures = 0;
+          oled_hold_until = t;
+          last_oled_init_try = t - kOledRetryMs;
+        }
+      }
+    } else {
+      const bool moving = prod_ui.calibration_open ||
+                          prod_ui.navigation_mode == app::contract::NavigationMode::Play;
+      if (t - nav.last_ui >= (nav.dirty || moving ? kFrameMs : kKeepaliveMs)) {
+        nav.last_ui = t;
+        nav.dirty = false;
+        const ProductionRenderCtx rctx { ctx, prod_ui };
+        render_production_screen(oled, rctx);
+      }
     }
 
-    vTaskDelay(pdMS_TO_TICKS(10));
+    // While a slice was sent the task slept already; one tick lets the idle
+    // task run, which the watchdog asks for.
+    vTaskDelay(oled.busy() ? 1 : pdMS_TO_TICKS(kPassMs));
   }
 #endif
 }

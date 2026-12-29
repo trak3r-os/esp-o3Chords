@@ -8,7 +8,7 @@
 namespace app::config {
 
 constexpr uint32_t kMagic = 0x4F334346;  // O3CF
-constexpr uint16_t kVersion = 4;
+constexpr uint16_t kVersion = 5;
 
 enum class DecodeStatus : uint8_t { Valid, Missing, Corrupt, Unsupported };
 enum class MigrationStatus : uint8_t { Valid, Corrupt, Unsupported };
@@ -36,6 +36,11 @@ DecodeResult migrate_v2(const uint8_t* buffer, size_t size, contract::Config& ou
 // v3 source_version on an otherwise-valid blob.
 DecodeResult migrate_v3(const uint8_t* buffer, size_t size, contract::Config& out);
 
+// v4 -> v5: v5 adds the SOLO family, ChordParams::latch and four presets, and
+// renumbers PresetId into the keypad's order. Call this when decode() reports
+// a v4 source_version on an otherwise-valid blob.
+DecodeResult migrate_v4(const uint8_t* buffer, size_t size, contract::Config& out);
+
 // Maps a v2 RecipeId onto the family/preset that absorbed it. Shared by
 // migrate_v2() and by the production Recipe-slot selector
 // (input_context.cpp), which resolves the legacy JoystickPlayMode
@@ -43,8 +48,8 @@ DecodeResult migrate_v3(const uint8_t* buffer, size_t size, contract::Config& ou
 app::PresetId preset_for_recipe_v2(contract::RecipeId recipe);
 
 // Recalls preset `id`: overwrites only the family it belongs to, leaving the
-// other three families' live tuning untouched (persisting all four families
-// is what makes this safe).
+// live tuning of the others untouched (persisting every family is what makes
+// this safe). Solo, alone in its family, keeps the player's own settings.
 void recall_preset(app::JoyFamilyState& state, app::PresetId id);
 
 // The only legacy adapter: v1 Settings enters the canonical Config model.

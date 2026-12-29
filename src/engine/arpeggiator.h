@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/performer.h"
+#include "engine/rng.h"
 #include <cstdint>
 #include <vector>
 
@@ -25,6 +26,7 @@ enum class ArpRate {
 
 class Arpeggiator {
  public:
+  void seed(uint32_t value) { rng_.seed(value); }
   void set_enabled(bool enabled) { enabled_ = enabled; }
   void set_pattern(ArpPattern pattern) { pattern_ = pattern; }
   void set_rate(ArpRate rate) { rate_ = rate; }
@@ -53,6 +55,7 @@ class Arpeggiator {
   ArpRate rate_ = ArpRate::kEighth;
   uint8_t gate_percent_ = 80;  // 80% gate
   uint8_t octaves_ = 1;         // 1-4 octaves
+  mutable Rng rng_;
 
   // Generate arpeggio sequence based on pattern
   std::vector<uint8_t> generate_arp_sequence(

@@ -4,15 +4,18 @@
 namespace app {
 
 const PresetInfo kPresets[static_cast<size_t>(PresetId::kCount)] = {
-    {PresetId::kLead, JoyFamily::kNotes, "Lead"},
-    {PresetId::kBass, JoyFamily::kNotes, "Bass"},
-    {PresetId::kDrone, JoyFamily::kNotes, "Drone"},
-    {PresetId::kColors, JoyFamily::kChord, "Colors"},
-    {PresetId::kDiscover, JoyFamily::kChord, "Discover"},
-    {PresetId::kVoicings, JoyFamily::kChord, "Voicings"},
-    {PresetId::kBend, JoyFamily::kCont, "Bend"},
-    {PresetId::kMacro, JoyFamily::kCont, "Macro"},
-    // {PresetId::kFlip, JoyFamily::kParam, "Flip"},  // Disabled.
+    {PresetId::kLead, JoyFamily::kNotes, "Lead", "Up/down plays a scale"},
+    {PresetId::kSolo, JoyFamily::kSolo, "Solo", "Push: it improvises"},
+    {PresetId::kHarp, JoyFamily::kNotes, "Harp", "Sweep to strum"},
+    {PresetId::kBass, JoyFamily::kNotes, "Bass", "8 ways, 8 bass notes"},
+    {PresetId::kMorph, JoyFamily::kChord, "Morph", "Bends the held chord"},
+    {PresetId::kPulse, JoyFamily::kChord, "Pulse", "Chord in rhythm"},
+    {PresetId::kColors, JoyFamily::kChord, "Colors", "Arms the next chord"},
+    {PresetId::kDiscover, JoyFamily::kChord, "Discover", "Suggests a chord"},
+    {PresetId::kVoicings, JoyFamily::kChord, "Voicings", "Spreads the chords"},
+    {PresetId::kDrone, JoyFamily::kNotes, "Drone", "Latches a chord"},
+    {PresetId::kBend, JoyFamily::kCont, "Bend", "Pitch and vibrato"},
+    {PresetId::kMacro, JoyFamily::kCont, "Macro", "Two MIDI controls"},
 };
 
 namespace {
@@ -21,8 +24,18 @@ NotesParams notes_lead() {
   NotesParams p;
   p.source = NoteSource::kScale;
   p.gesture = NoteGesture::kWalk;
+  p.octave = 1;  // a melody, above the keypad's chords
   p.voices = NoteVoices::kNote;
   p.sustain = NoteSustain::kMomentary;
+  p.velocity_mode = NoteVelocityMode::kByDistance;
+  p.channel = NoteChannel::kLead;
+  return p;
+}
+
+NotesParams notes_harp() {
+  NotesParams p;
+  p.source = NoteSource::kChordTones;
+  p.gesture = NoteGesture::kSweep;
   p.velocity_mode = NoteVelocityMode::kByDistance;
   p.channel = NoteChannel::kLead;
   return p;
@@ -90,11 +103,15 @@ ContParams cont_macro() {
 bool joystick_push_param(PresetId preset, contract::ParamId& out) {
   using P = contract::ParamId;
   switch (preset) {
-    // Source is the one parameter that means the same thing in all three
-    // NOTES presets. Drone's own defining field, Voices, lives in the menu
+    // Source is the one parameter that means the same thing in every NOTES
+    // preset. Drone's own defining field, Voices, lives in the menu
     // rather than on the push slot.
-    case PresetId::kLead: case PresetId::kBass: case PresetId::kDrone:
+    case PresetId::kLead: case PresetId::kHarp: case PresetId::kBass: case PresetId::kDrone:
       out = P::NotesSource; return true;
+    case PresetId::kSolo:
+      out = P::SoloStyle; return true;
+    case PresetId::kMorph: case PresetId::kPulse:
+      out = P::ChordLatch; return true;
     // Voicings has no field of its own to push (order/retrigger are
     // per-preset constants, hidden from the menu); Palette only matters to
     // Colors and Discover.
@@ -108,7 +125,10 @@ JoyFamilyState preset_defaults(PresetId id) {
   JoyFamilyState s;
   switch (id) {
     case PresetId::kLead:     s.notes = notes_lead(); break;
+    case PresetId::kSolo:     s.solo = SoloParams{}; break;
+    case PresetId::kHarp:     s.notes = notes_harp(); break;
     case PresetId::kBass:     s.notes = notes_bass(); break;
+    case PresetId::kMorph: case PresetId::kPulse: s.chord = ChordParams{}; break;
     case PresetId::kDrone:    s.notes = notes_drone(); break;
     case PresetId::kColors:   s.chord = chord_colors(); break;
     case PresetId::kDiscover: s.chord = chord_discover(); break;

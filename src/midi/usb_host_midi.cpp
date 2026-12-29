@@ -1,5 +1,6 @@
 #include "midi/usb_host_midi.h"
 #include "engine/midi_clock.h"
+#include "midi/midi_wire.h"
 #include "esp_log.h"
 
 #if __has_include("usb/usb_host.h") && __has_include("freertos/FreeRTOS.h")
@@ -13,10 +14,6 @@
 #endif
 
 static const char* TAG = "UsbHostMidi";
-
-// USB Audio Class 1.0 identifiers for MIDI Streaming interface
-static constexpr uint8_t kAudioClass   = 0x01;
-static constexpr uint8_t kMidiSubclass = 0x03;
 
 // USB MIDI Event Packet is always 4 bytes (USB Audio Class 1.0 §4)
 static constexpr size_t kMidiPktSize = 4;
@@ -61,91 +58,22 @@ struct UsbHostCtx {
   // endpoint and restarts reception (not legal from inside the callback).
   bool    in_needs_recovery = false;
   uint8_t in_error_streak   = 0;
+  bool    out_needs_recovery = false;  // the same for bulk_out_cb
+  uint8_t out_error_streak   = 0;
 };
 
 // A device that keeps failing is left alone until it is replugged.
-static constexpr uint8_t kMaxInRecoveries = 5;
+static constexpr uint8_t kMaxRecoveries = 5;
 
-// -------------------------------------------------------------------------
-// Descriptor helpers
-
-// Scan a config descriptor for a USB MIDI Streaming interface and its bulk
-// endpoints.  Returns true if at least one bulk-in endpoint was found.
-static bool find_midi_interface(const usb_config_desc_t* cfg,
-                                 uint8_t& intf_out,
-                                 uint8_t& ep_in_out,
-                                 uint8_t& ep_out_out) {
-  int  off      = 0;
-  bool in_midi  = false;
-  bool found_in = false;
-  ep_out_out = 0;
-
-  while (off < cfg->wTotalLength) {
-    const auto* d = reinterpret_cast<const usb_standard_desc_t*>(
-        reinterpret_cast<const uint8_t*>(cfg) + off);
-    if (!d->bLength) break;
-
-    if (d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
-      const auto* id = reinterpret_cast<const usb_intf_desc_t*>(d);
-      in_midi = (id->bInterfaceClass    == kAudioClass &&
-                 id->bInterfaceSubClass == kMidiSubclass);
-      if (in_midi) intf_out = id->bInterfaceNumber;
-    }
-
-    if (in_midi && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
-      const auto* ed = reinterpret_cast<const usb_ep_desc_t*>(d);
-      if ((ed->bmAttributes & USB_BM_ATTRIBUTES_XFER_BULK) != 0) {
-        if (ed->bEndpointAddress & 0x80) {
-          ep_in_out = ed->bEndpointAddress;
-          found_in  = true;
-        } else {
-          ep_out_out = ed->bEndpointAddress;
-        }
-      }
-    }
-    off += d->bLength;
-  }
-  return found_in;
-}
-
-// -------------------------------------------------------------------------
-// MIDI packet dispatcher
-
-// Parse a single 4-byte USB MIDI Event Packet.
-// Realtime clock bytes (0xF8-0xFC) → MidiClock::feed_byte.
-// Channel messages → Router fan-out.
 static void dispatch_packet(UsbHostMidi* self, const uint8_t* pkt) {
-  // pkt[0] = Cable[4b] | CIN[4b]   pkt[1-3] = MIDI status + data
-  const uint8_t status = pkt[1];
-  const uint8_t d1     = pkt[2];
-  const uint8_t d2     = pkt[3];
-
-  if (status >= 0xF8 && status <= 0xFC) {
-    if (self->midi_clock())
-      self->midi_clock()->feed_byte(status, engine::ClockSource::kUsb);
-    return;
-  }
-
-  const uint8_t type = status >> 4;
-  const uint8_t ch   = status & 0x0F;
-  switch (type) {
-    case 0x9:
-      if (d2 > 0) self->router_ref().forward_note_on(self, ch, d1, d2);
-      else        self->router_ref().forward_note_off(self, ch, d1, 0);
-      break;
-    case 0x8:
-      self->router_ref().forward_note_off(self, ch, d1, d2);
-      break;
-    case 0xB:
-      self->router_ref().forward_control_change(self, ch, d1, d2);
-      break;
-    case 0xE: {
-      int16_t bend = static_cast<int16_t>((d2 << 7) | d1) - 8192;
-      self->router_ref().forward_pitch_bend(self, ch, bend);
-      break;
-    }
-    default: break;
-  }
+  uint8_t realtime[3];
+  const size_t count = usb_realtime(pkt, realtime);
+  if (self->midi_clock())
+    for (size_t i = 0; i < count; ++i) self->midi_clock()->feed_byte(realtime[i], engine::ClockSource::kUsb);
+  // Channel messages carry their status nibble as Code Index Number; anything
+  // else (SysEx, single bytes, padding) is not for the Router.
+  const uint8_t cin = pkt[0] & 0x0F;
+  if (cin >= 0x8 && cin <= 0xE && (pkt[1] >> 4) == cin) self->thru().message(pkt[1], pkt[2], pkt[3]);
 }
 
 // -------------------------------------------------------------------------
@@ -192,12 +120,12 @@ static void bulk_in_cb(usb_transfer_t* xfer) {
 static void recover_bulk_in(UsbHostCtx* ctx) {
   ctx->in_needs_recovery = false;
   if (!ctx->dev_hdl || !ctx->bulk_in || !ctx->device_claimed) return;
-  if (++ctx->in_error_streak > kMaxInRecoveries) {
+  if (++ctx->in_error_streak > kMaxRecoveries) {
     ESP_LOGE(TAG, "MIDI input keeps failing; giving up until the device is replugged");
     return;
   }
   ESP_LOGW(TAG, "MIDI input error; restarting reception (%u/%u)",
-           ctx->in_error_streak, kMaxInRecoveries);
+           ctx->in_error_streak, kMaxRecoveries);
   usb_host_endpoint_halt(ctx->dev_hdl, ctx->ep_in);   // already halted after an error: result ignored
   usb_host_endpoint_flush(ctx->dev_hdl, ctx->ep_in);
   usb_host_endpoint_clear(ctx->dev_hdl, ctx->ep_in);
@@ -210,9 +138,38 @@ static void submit_pending_locked(UsbHostCtx* ctx);
 
 static void bulk_out_cb(usb_transfer_t* xfer) {
   if (!g_out_mutex) return;
+  auto* ctx = static_cast<UsbHostCtx*>(xfer->context);
+  xSemaphoreTake(g_out_mutex, portMAX_DELAY);
+  if (xfer->status == USB_TRANSFER_STATUS_COMPLETED) {
+    ctx->out_error_streak = 0;
+    g_send_busy = false;
+    submit_pending_locked(ctx);
+  } else if (xfer->status != USB_TRANSFER_STATUS_NO_DEVICE && xfer->status != USB_TRANSFER_STATUS_CANCELED) {
+    // The endpoint is halted: stay busy, so that nothing is submitted to it,
+    // until the client task has cleared it.
+    g_out_count = 0;
+    ctx->out_needs_recovery = true;
+    if (g_usb_host) g_usb_host->on_output_lost();
+    usb_host_client_unblock(ctx->client_hdl);
+  }
+  xSemaphoreGive(g_out_mutex);
+}
+
+// Runs on the client task, outside any callback.
+static void recover_bulk_out(UsbHostCtx* ctx) {
+  ctx->out_needs_recovery = false;
+  if (!ctx->dev_hdl || !ctx->bulk_out || !ctx->device_claimed) return;
+  if (++ctx->out_error_streak > kMaxRecoveries) {
+    ESP_LOGE(TAG, "MIDI output keeps failing; giving up until the device is replugged");
+    return;
+  }
+  ESP_LOGW(TAG, "MIDI output error; restarting (%u/%u)", ctx->out_error_streak, kMaxRecoveries);
+  usb_host_endpoint_halt(ctx->dev_hdl, ctx->ep_out);  // already halted after an error: result ignored
+  usb_host_endpoint_flush(ctx->dev_hdl, ctx->ep_out);
+  usb_host_endpoint_clear(ctx->dev_hdl, ctx->ep_out);
   xSemaphoreTake(g_out_mutex, portMAX_DELAY);
   g_send_busy = false;
-  submit_pending_locked(static_cast<UsbHostCtx*>(xfer->context));
+  submit_pending_locked(ctx);
   xSemaphoreGive(g_out_mutex);
 }
 
@@ -231,6 +188,7 @@ static void submit_pending_locked(UsbHostCtx* ctx) {
   if (usb_host_transfer_submit(ctx->bulk_out) != ESP_OK) {
     g_send_busy = false;
     g_out_count = 0;  // the pipe is not taking data; do not replay stale notes later
+    if (g_usb_host) g_usb_host->on_output_lost();
     return;
   }
   g_out_head = (g_out_head + n) % kOutQueuePackets;
@@ -262,20 +220,20 @@ static void client_event_cb(const usb_host_client_event_msg_t* msg, void* arg) {
       return;
     }
 
-    uint8_t intf_num = 0xFF, ep_in = 0, ep_out = 0;
-    if (!find_midi_interface(cfg, intf_num, ep_in, ep_out)) {
+    UsbMidiPort port;
+    if (!find_usb_midi_port(reinterpret_cast<const uint8_t*>(cfg), cfg->wTotalLength, port)) {
       ESP_LOGW(TAG, "Device addr=%u is not a MIDI device — ignoring", ctx->dev_addr);
       usb_host_device_close(ctx->client_hdl, ctx->dev_hdl);
       ctx->dev_hdl = nullptr;
       return;
     }
-    ctx->intf_num = intf_num;
-    ctx->ep_in    = ep_in;
-    ctx->ep_out   = ep_out;
+    ctx->intf_num = port.interface;
+    ctx->ep_in    = port.ep_in;
+    ctx->ep_out   = port.ep_out;
 
     if (usb_host_interface_claim(ctx->client_hdl, ctx->dev_hdl,
                                   ctx->intf_num, 0) != ESP_OK) {
-      ESP_LOGE(TAG, "Failed to claim MIDI interface %u", intf_num);
+      ESP_LOGE(TAG, "Failed to claim MIDI interface %u", port.interface);
       usb_host_device_close(ctx->client_hdl, ctx->dev_hdl);
       ctx->dev_hdl = nullptr;
       return;
@@ -283,6 +241,8 @@ static void client_event_cb(const usb_host_client_event_msg_t* msg, void* arg) {
     ctx->device_claimed = true;
     ctx->in_needs_recovery = false;
     ctx->in_error_streak = 0;
+    ctx->out_needs_recovery = false;
+    ctx->out_error_streak = 0;
 
     // Allocate and start bulk-in transfer for receiving MIDI data.
     if (usb_host_transfer_alloc(kBulkBufSize, 0, &ctx->bulk_in) != ESP_OK) {
@@ -315,7 +275,7 @@ static void client_event_cb(const usb_host_client_event_msg_t* msg, void* arg) {
 
     g_usb_host->on_device_ready();
     ESP_LOGI(TAG, "MIDI device ready — intf=%u ep_in=0x%02x ep_out=0x%02x",
-             intf_num, ep_in, ep_out);
+             port.interface, port.ep_in, port.ep_out);
     return;
 
   cleanup_interface:
@@ -373,6 +333,7 @@ void UsbHostMidi::client_task(void* arg) {
       vTaskDelay(pdMS_TO_TICKS(10));
     }
     if (ctx->in_needs_recovery) recover_bulk_in(ctx);
+    if (ctx->out_needs_recovery) recover_bulk_out(ctx);
   }
 }
 
@@ -387,7 +348,7 @@ struct UsbHostCtx {};
 // UsbHostMidi — public API
 // ---------------------------------------------------------------------------
 
-UsbHostMidi::UsbHostMidi(Router& router) : router_(router) {
+UsbHostMidi::UsbHostMidi(Router& router) : router_(router), thru_(router, this) {
   router_.register_sink(this);
 }
 
@@ -472,7 +433,7 @@ bool UsbHostMidi::begin() {
 
   // Spawn MIDI client task.
   ret = xTaskCreatePinnedToCore(
-      client_task, "usb_midi_cli", 4096, ctx_, 3,
+      client_task, "usb_midi_cli", 5120, ctx_, 3,
       &ctx_->client_task_h, 0);
   if (ret != pdPASS) {
     ESP_LOGE(TAG, "Failed to create usb_midi_cli task");
@@ -489,10 +450,7 @@ bool UsbHostMidi::begin() {
 #endif
 }
 
-void UsbHostMidi::loop() {
-  // All event processing happens in the USB tasks.
-  // Nothing to poll from the main loop.
-}
+void UsbHostMidi::loop() { service_recovery(); }
 
 void UsbHostMidi::enable(bool enabled) {
   enabled_ = enabled;
@@ -500,12 +458,18 @@ void UsbHostMidi::enable(bool enabled) {
 }
 
 void UsbHostMidi::on_device_ready() {
+#if HAVE_USB_HOST
+  takes_midi_ = ctx_ && ctx_->bulk_out;
+#endif
+  note_link_lost();  // it may still be sounding what the last connection left
   connected_ = true;
 }
 
 void UsbHostMidi::on_device_gone() {
 #if HAVE_USB_HOST
   connected_   = false;
+  // Before the lock below: this sends to the other transports.
+  thru_.source_gone();
   // Senders check connected_/bulk_out under this lock, so the transfer cannot
   // be freed between their check and their use of it.
   if (g_out_mutex) xSemaphoreTake(g_out_mutex, portMAX_DELAY);
@@ -536,56 +500,29 @@ void UsbHostMidi::on_device_gone() {
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// Send helpers
-
-void UsbHostMidi::send_usb_midi(uint8_t cin, uint8_t status, uint8_t d1, uint8_t d2) {
+bool UsbHostMidi::write_message(const uint8_t* message, size_t size) {
 #if HAVE_USB_HOST
-  if (!enabled_ || !g_out_mutex) return;
+  if (!g_out_mutex) return false;
+  bool queued = false;
   xSemaphoreTake(g_out_mutex, portMAX_DELAY);
-  if (connected_ && ctx_ && ctx_->bulk_out && ctx_->ep_out != 0 && g_out_count < kOutQueuePackets) {
+  if (connected_ && ctx_ && ctx_->bulk_out && g_out_count < kOutQueuePackets) {
     uint8_t* pkt = g_out_queue[(g_out_head + g_out_count) % kOutQueuePackets];
-    pkt[0] = cin; pkt[1] = status; pkt[2] = d1; pkt[3] = d2;
+    // For channel messages the Code Index Number is the status nibble.
+    pkt[0] = message[0] >> 4;
+    pkt[1] = message[0];
+    pkt[2] = message[1];
+    pkt[3] = size > 2 ? message[2] : 0;
     ++g_out_count;
     submit_pending_locked(ctx_);
+    queued = true;
   }
   xSemaphoreGive(g_out_mutex);
+  return queued;
 #else
-  (void)cin; (void)status; (void)d1; (void)d2;
+  (void)message;
+  (void)size;
+  return false;
 #endif
-}
-
-void UsbHostMidi::send_note_on(uint8_t ch, uint8_t note, uint8_t vel) {
-  send_usb_midi(0x09,
-                static_cast<uint8_t>(0x90 | (ch & 0x0F)),
-                note & 0x7F,
-                vel  & 0x7F);
-}
-
-void UsbHostMidi::send_note_off(uint8_t ch, uint8_t note, uint8_t vel) {
-  send_usb_midi(0x08,
-                static_cast<uint8_t>(0x80 | (ch & 0x0F)),
-                note & 0x7F,
-                vel  & 0x7F);
-}
-
-void UsbHostMidi::send_pitch_bend(uint8_t ch, int16_t value) {
-  const uint16_t v = static_cast<uint16_t>(value + 8192) & 0x3FFF;
-  send_usb_midi(0x0E,
-                static_cast<uint8_t>(0xE0 | (ch & 0x0F)),
-                static_cast<uint8_t>(v & 0x7F),
-                static_cast<uint8_t>((v >> 7) & 0x7F));
-}
-
-void UsbHostMidi::send_control_change(uint8_t ch, uint8_t cc, uint8_t val) {
-  send_usb_midi(0x0B,
-                static_cast<uint8_t>(0xB0 | (ch & 0x0F)),
-                cc,
-                val);
-}
-
-void UsbHostMidi::send_channel_pressure(uint8_t ch, uint8_t val) {
-  send_usb_midi(0x0D, static_cast<uint8_t>(0xD0 | (ch & 0x0F)), val & 0x7F, 0);
 }
 
 }  // namespace midi

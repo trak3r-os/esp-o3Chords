@@ -7,23 +7,26 @@
 // embeds JoyFamilyState), so pulling contracts.h in here would be circular.
 namespace app::contract { enum class ParamId : uint16_t; }
 
-// The joystick's parameter model: four families (code) plus eight factory
-// presets (data). Each family keeps its own full parameter set at all times
-// — switching preset only overwrites the parameters of the family that
-// preset belongs to, so tuning in one family is never lost by visiting
-// another. There is no physical joystick button on this hardware, so family
-// selection is never a separate gesture: rotating the Recipe slot walks all
-// presets in a fixed order grouped by family, and the family is whichever
-// preset is current.
+// The joystick's parameter model: five families (code) plus twelve factory
+// presets (data). Choosing a preset recalls its factory values, which replace
+// the parameters of the family it belongs to: changes to a preset's rows last
+// as long as it stays selected. The other families' parameters are carried
+// along untouched but have no say until one of their presets is chosen, and
+// that recalls its own values too. There is no physical joystick button on this hardware, so family
+// selection is never a separate gesture: the preset implies the family. The
+// Recipe slot walks the presets in PresetId order, and holding 0 on the keypad
+// lays the same twelve out on the top three key rows (see preset_for_key).
 namespace app {
 
-enum class JoyFamily : uint8_t { kNotes, kChord, kCont, kParam, kCount };
+enum class JoyFamily : uint8_t { kNotes, kChord, kCont, kParam, kSolo, kCount };
 
 // ---------------------------------------------------------------------------
 // NOTES — the joystick fires its own notes.
 // ---------------------------------------------------------------------------
 enum class NoteSource : uint8_t { kDegrees, kScale, kChordTones, kIntervals, kPentatonic };
-enum class NoteGesture : uint8_t { kClock, kWalk };
+// kSweep: the stick's height picks a string and moving across strings plucks
+// each one on the way, like the strum plate of an Omnichord.
+enum class NoteGesture : uint8_t { kClock, kWalk, kSweep };
 enum class NoteVoices : uint8_t { kNote, kChord };
 enum class NoteSustain : uint8_t { kMomentary, kLatch };
 enum class NoteVelocityMode : uint8_t { kFixed, kByDistance };
@@ -44,17 +47,19 @@ struct NotesParams {
 // ---------------------------------------------------------------------------
 // CHORD — the joystick transforms the chord (writes into ChordModifier).
 // ---------------------------------------------------------------------------
-// What a direction changes is fixed per preset, not a field: Colors/Discover
-// change quality, Voicings changes voicing. Direction changes are armed
-// silently and applied by the next numbered-key chord; center release never
-// undoes them. `order` and `retrigger` are per-preset constants, not exposed
-// in the menu.
+// What a direction changes is fixed per preset, not a field. Colors and
+// Discover arm a quality silently for the next numbered-key chord, Voicings
+// sets the voicing of a held chord too; center release never undoes them. Morph and Pulse act on the chord that is
+// sounding, while the stick is pushed: Morph changes its quality, Pulse
+// re-attacks it in rhythm. `latch` keeps their effect after release. `order`
+// and `retrigger` are per-preset constants, not exposed in the menu.
 enum class ChordOrder : uint8_t { kFixed, kRanking };
 
 struct ChordParams {
   uint8_t palette = 0;  // index into kQualityMaps
   ChordOrder order = ChordOrder::kFixed;
   bool retrigger = false;
+  bool latch = false;   // Morph, Pulse: stay on after the stick recentres
 };
 
 // ---------------------------------------------------------------------------
@@ -110,22 +115,42 @@ struct ParamParams {
   bool retrigger_on_change = false;
 };
 
-// All four families' state, always persisted together, so each family keeps
-// its own parameter set.
+// ---------------------------------------------------------------------------
+// SOLO — the instrument improvises over the current chord; the stick steers.
+// ---------------------------------------------------------------------------
+// X sets how busy the line is, Y which way it climbs, distance how hard it
+// plays. The line itself comes from engine::SoloPlayer.
+enum class SoloStyle : uint8_t { kMelodic, kBlues, kBebop, kFlow, kCount };
+// kStick follows X (left = quarters ... right = sixteenths).
+enum class SoloSpeed : uint8_t { kStick, kQuarter, kEighth, kTriplet, kSixteenth, kCount };
+
+struct SoloParams {
+  SoloStyle style = SoloStyle::kMelodic;
+  SoloSpeed speed = SoloSpeed::kStick;
+  int8_t octave = 0;    // -2..+2 around the octave above the chords
+  bool latch = false;   // a push starts the solo, later ones steer it, a flick ends it
+};
+
+// Every family's state, always persisted together, so each family keeps its
+// own parameter set.
 struct JoyFamilyState {
   NotesParams notes;
   ChordParams chord;
   ContParams cont;
   ParamParams param;
+  SoloParams solo;
 };
 
-// The eight selectable factory presets, grouped by family in the fixed order
-// the Recipe slot rotates through. Flip is not offered; its numeric value
-// remains as an alias for decoding/source compatibility only.
+// The twelve selectable factory presets, in the order the Recipe slot walks
+// and the 0-layer lays them out: four per keypad row, melody first, then what
+// changes the chord, then texture and continuous control. The wire format
+// stores these values, so inserting one needs a new version and a migration
+// table (config_codec.cpp). Flip is not offered; the name remains as an alias
+// for source compatibility only.
 enum class PresetId : uint8_t {
-  kLead, kBass, kDrone,      // NOTES
-  kColors, kDiscover, kVoicings,   // CHORD
-  kBend, kMacro,                   // CONT
+  kLead, kSolo, kHarp, kBass,            // keys 1 2 3 A
+  kMorph, kPulse, kColors, kDiscover,    // keys 4 5 6 B
+  kVoicings, kDrone, kBend, kMacro,      // keys 7 8 9 C
   kCount,
   kFlip = kCount,                  // Disabled compatibility alias.
 };
@@ -134,6 +159,7 @@ struct PresetInfo {
   PresetId id;
   JoyFamily family;
   const char* name;
+  const char* hint;  // what pushing the stick does, at most 21 characters
 };
 
 extern const PresetInfo kPresets[static_cast<size_t>(PresetId::kCount)];
@@ -159,5 +185,12 @@ void apply_legacy_harmony_override(NotesParams& notes);
 // which ParamId that is. Returns false (and leaves `out` unset) for CONT and
 // PARAM, where no single axis beats the rest.
 bool joystick_push_param(PresetId preset, contract::ParamId& out);
+
+// The preset a keypad index (0..15, row-major) selects in the 0-layer, or
+// kCount for the bottom row, which has other jobs there.
+constexpr PresetId preset_for_key(uint8_t keypad_index) {
+  return keypad_index < static_cast<uint8_t>(PresetId::kCount)
+      ? static_cast<PresetId>(keypad_index) : PresetId::kCount;
+}
 
 }  // namespace app

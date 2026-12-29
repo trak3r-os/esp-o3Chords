@@ -230,7 +230,7 @@ static void test_colors_direction_is_silent_even_over_a_held_chord() {
 // return to centre: a chord held on the keypad keeps sounding until its key
 // is released.
 static void test_chord_flick_and_recentre_leaves_a_held_chord_sounding() {
-    for (PresetId id : {PresetId::kColors, PresetId::kDiscover, PresetId::kVoicings}) {
+    for (PresetId id : {PresetId::kColors, PresetId::kDiscover}) {
         Ctx c; ASSERT_TRUE(c.select(id));
         c.key(0, true);  // hold degree I
         ASSERT_TRUE(c.engine.held_active());
@@ -390,7 +390,11 @@ static void test_cccontrol_sends_on_joy_channel() {
 static void test_cccontrol_center_maps_to_midpoint() {
     Ctx c; c.set_mode(JoystickPlayMode::kCCControl);
     c.joy(0, 0);
-    // cc_last starts at -1, so the first reading always sends.
+    // Choosing the preset must not pull the synth's expression to half: a
+    // controller stays unsent until the stick has moved it once.
+    ASSERT_EQ(c.sink.count_cc(), 0);
+    c.joy(kRail, kRail);
+    c.joy(0, 0);
     ASSERT_EQ(c.sink.last_cc(1), 63);
     ASSERT_EQ(c.sink.last_cc(11), 63);
 }
@@ -470,6 +474,7 @@ static void test_cont_aftertouch_target_sends_channel_pressure() {
     ASSERT_EQ(c.sink.last_at(), 127);
     for (auto& m : c.sink.msgs) if (m.t == "at") ASSERT_EQ(m.ch, 3);  // joy channel
     ASSERT_FALSE(c.sink.has_cc(1));     // X no longer streams its CC
+    c.joy(kRail, kRail);
     ASSERT_TRUE(c.sink.has_cc(11));     // Y still follows its own target
     c.joy(-kRail, 0);
     ASSERT_EQ(c.sink.last_at(), 0);
@@ -566,16 +571,23 @@ static void test_voicing_eight_directions_are_eight_voicings() {
     }
 }
 
-static void test_voicing_direction_does_not_strum_or_retrigger() {
+// A held chord takes the new shape: the notes both shapes share ring on, only
+// the others are struck or let go.
+static void test_voicing_direction_reshapes_the_held_chord_without_a_strum() {
     Ctx c; ASSERT_TRUE(c.select(PresetId::kVoicings));
     c.key(0, true);  // a chord is held
     c.sink.clear();
     c.joy(kRail, 0, 0);
     ASSERT_EQ(c.cfg().voicing_spread, static_cast<uint8_t>(engine::VoicingSpread::kDrop2));
-    c.joy(-kRail, 0, 4);
-    ASSERT_EQ(c.cfg().voicing_spread, static_cast<uint8_t>(engine::VoicingSpread::kRootless));
+    ASSERT_EQ(c.sink.count("on"), 1);
+    ASSERT_EQ(c.sink.count("off"), 1);
+    c.sink.clear();
+    c.joy(kRail, 0, 0);  // resting there adds nothing
+    c.joy(0, 0);
     ASSERT_EQ(c.sink.count("on"), 0);
     ASSERT_EQ(c.sink.count("off"), 0);
+    c.joy(-kRail, 0, 4);
+    ASSERT_EQ(c.cfg().voicing_spread, static_cast<uint8_t>(engine::VoicingSpread::kRootless));
     ASSERT_TRUE(c.engine.held_active());
 }
 
@@ -668,7 +680,7 @@ int main() {
     TEST_SUITE("CHORD/Voicings — a direction writes the Voicing parameter");
     RUN_TEST(test_voicing_direction_updates_config_settings_and_modifier);
     RUN_TEST(test_voicing_eight_directions_are_eight_voicings);
-    RUN_TEST(test_voicing_direction_does_not_strum_or_retrigger);
+    RUN_TEST(test_voicing_direction_reshapes_the_held_chord_without_a_strum);
     RUN_TEST(test_voicing_direction_is_a_real_settings_edit);
     RUN_TEST(test_voicing_does_not_arm_a_colour);
     RUN_TEST(test_service_ticks_leave_octave_and_inversion_alone);

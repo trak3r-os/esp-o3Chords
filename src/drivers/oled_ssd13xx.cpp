@@ -1,6 +1,7 @@
 #include "drivers/oled_ssd13xx.h"
 #include "drivers/oled_framebuffer.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "esp_log.h"
@@ -12,101 +13,99 @@ namespace drivers {
 
 static const char* TAG = "OLED";
 
-static bool should_log_i2c_warning() {
-  static int64_t next_log_us = 0;
-  const int64_t now = esp_timer_get_time();
-  if (now < next_log_us) return false;
-  next_log_us = now + 1000000;
+namespace {
+
+// A slice is made of these: short enough to sit in the I2C peripheral's
+// 32-byte FIFO together with its address and control bytes.
+constexpr size_t kMaxData = 16;
+constexpr size_t kMaxCommands = 3;
+// What the bus carries besides the payload: the device address and the
+// control byte of a transaction, and the transaction that moves the pointer.
+constexpr size_t kDataOverhead = 2;
+constexpr size_t kAddressCost = 2 + kMaxCommands;
+// A healthy transaction takes under 2 ms. A stuck bus must not hold up the
+// main loop for much longer than that.
+constexpr uint32_t kTransferTimeoutMs = 20;
+// One page is rewritten this often even if nothing changed: a glitch on the
+// wires can corrupt the panel without failing any transfer.
+constexpr uint32_t kScrubIntervalMs = 2000;
+
+uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+
+bool should_log_i2c_warning() {
+  static uint32_t next_log_ms = 0;
+  const uint32_t now = now_ms();
+  if (static_cast<int32_t>(now - next_log_ms) < 0) return false;
+  next_log_ms = now + 5000;
   return true;
 }
+
+}  // namespace
 
 bool OledSsd13xx::begin(const OledConfig& cfg) {
   if (!cfg.width || cfg.width > 128 || !cfg.height ||
       cfg.height > 64 || cfg.height % 8 != 0) return false;
   cfg_ = cfg;
   if (initialized_) return true;
-  valid_pages_ = 0;
 
-  // Basic SSD1306-compatible init sequence; works with many SSD1315 modules.
-  bool ok = true;
-  ok &= write_cmd(0xAE);               // display off
-  ok &= write_cmd2(0xD5, 0x80);        // clock
-  ok &= write_cmd2(0xA8, cfg_.height - 1);  // multiplex
-  ok &= write_cmd2(0xD3, 0x00);        // display offset
-  ok &= write_cmd(0x40);               // start line
-  ok &= write_cmd2(0x8D, 0x14);        // charge pump
-  ok &= write_cmd2(0x20, 0x02);        // page mode, matching flush page/column commands
-  ok &= write_cmd(cfg_.flip_x ? 0xA0 : 0xA1); // segment remap
-  ok &= write_cmd(cfg_.flip_y ? 0xC0 : 0xC8); // com scan direction
-  ok &= write_cmd2(0xDA, 0x12);        // com pins
-  ok &= write_cmd2(0x81, 0xCF);        // contrast
-  ok &= write_cmd2(0xD9, 0xF1);        // precharge
-  ok &= write_cmd2(0xDB, 0x40);        // vcom detect
-  ok &= write_cmd(0xA4);               // display follows RAM
-  ok &= write_cmd(0xA6);               // normal (not inverted)
-  ok &= write_cmd(0xAF);               // display on
-
-  if (!ok) {
-    ESP_LOGW(TAG, "OLED init failed (addr=0x%02X)", cfg_.addr);
-    return false;
+  // Basic SSD1306-compatible init sequence; works with many SSD1315 modules
+  // and, for the commands it has, the SH1106. One command per transaction.
+  const uint8_t init[][2] = {
+      {0xAE, 0},                                     // display off
+      {0xD5, 0x80},                                  // clock
+      {0xA8, static_cast<uint8_t>(cfg_.height - 1)}, // multiplex
+      {0xD3, 0x00},                                  // display offset
+      {0x40, 0},                                     // start line
+      {0x8D, 0x14},                                  // charge pump
+      {0x20, 0x02},                                  // page addressing, as service() expects
+      {static_cast<uint8_t>(cfg_.flip_x ? 0xA0 : 0xA1), 0},  // segment remap
+      {static_cast<uint8_t>(cfg_.flip_y ? 0xC0 : 0xC8), 0},  // com scan direction
+      {0xDA, 0x12},                                  // com pins
+      {0x81, 0xCF},                                  // contrast
+      {0xD9, 0xF1},                                  // precharge
+      {0xDB, 0x40},                                  // vcom detect
+      {0xA4, 0},                                     // display follows RAM
+      {0xA6, 0},                                     // normal (not inverted)
+      {0xAF, 0},                                     // display on
+  };
+  for (const auto& command : init) {
+    const bool has_argument = command[0] == 0xD5 || command[0] == 0xA8 || command[0] == 0xD3 ||
+                              command[0] == 0x8D || command[0] == 0x20 || command[0] == 0xDA ||
+                              command[0] == 0x81 || command[0] == 0xD9 || command[0] == 0xDB;
+    // Give up at the first refusal: with a dead bus each attempt costs a timeout.
+    if (!write_cmds(command, has_argument ? 2 : 1)) return false;
   }
 
   clear();
+  sync_.begin(cfg_.width, static_cast<uint8_t>(cfg_.height / 8));
+  origin_due_ = true;
+  last_scrub_ms_ = now_ms();
   initialized_ = true;
-  if (!flush()) {
-    initialized_ = false;
-    ESP_LOGW(TAG, "OLED init flush failed (addr=0x%02X)", cfg_.addr);
-    return false;
-  }
   ESP_LOGI(TAG, "OLED init OK (addr=0x%02X %ux%u)", cfg_.addr, cfg_.width, cfg_.height);
-  return true;
+  return flush();
 }
 
-bool OledSsd13xx::write_cmd(uint8_t cmd) {
-  uint8_t out[2] = {0x00, cmd};
-  esp_err_t err = i2c_master_write_to_device(cfg_.port, cfg_.addr, out, sizeof(out), pdMS_TO_TICKS(50));
-  if (err != ESP_OK) {
-    if (should_log_i2c_warning()) {
-      ESP_LOGW(TAG, "cmd 0x%02X failed: %s", cmd, esp_err_to_name(err));
-    }
-    return false;
-  }
-  return true;
+bool OledSsd13xx::transfer(const uint8_t* bytes, size_t count) {
+  const esp_err_t err = i2c_master_write_to_device(cfg_.port, cfg_.addr, bytes, count,
+                                                   pdMS_TO_TICKS(kTransferTimeoutMs));
+  if (err == ESP_OK) return true;
+  if (should_log_i2c_warning())
+    ESP_LOGW(TAG, "I2C write to 0x%02X failed: %s", cfg_.addr, esp_err_to_name(err));
+  return false;
 }
 
-bool OledSsd13xx::write_cmd2(uint8_t cmd, uint8_t arg) {
-  uint8_t out[3] = {0x00, cmd, arg};
-  esp_err_t err = i2c_master_write_to_device(cfg_.port, cfg_.addr, out, sizeof(out), pdMS_TO_TICKS(50));
-  if (err != ESP_OK) {
-    if (should_log_i2c_warning()) {
-      ESP_LOGW(TAG, "cmd2 0x%02X failed: %s", cmd, esp_err_to_name(err));
-    }
-    return false;
-  }
-  return true;
+bool OledSsd13xx::write_cmds(const uint8_t* cmds, size_t count) {
+  if (count > kMaxCommands) return false;
+  uint8_t out[1 + kMaxCommands] = {0x00};  // control byte: commands follow
+  std::memcpy(out + 1, cmds, count);
+  return transfer(out, 1 + count);
 }
 
 bool OledSsd13xx::write_data(const uint8_t* data, size_t len) {
-  // Chunked writes: [0x40][data...]
-  static constexpr size_t kChunk = 16;
-  uint8_t out[1 + kChunk];
-  out[0] = 0x40;
-
-  size_t off = 0;
-  while (off < len) {
-    size_t n = len - off;
-    if (n > kChunk) n = kChunk;
-    std::memcpy(out + 1, data + off, n);
-    esp_err_t err = i2c_master_write_to_device(cfg_.port, cfg_.addr, out, 1 + n, pdMS_TO_TICKS(50));
-    if (err != ESP_OK) {
-      if (should_log_i2c_warning()) {
-        ESP_LOGW(TAG, "data write failed: %s", esp_err_to_name(err));
-      }
-      return false;
-    }
-    off += n;
-  }
-  return true;
+  if (len > kMaxData) return false;
+  uint8_t out[1 + kMaxData] = {0x40};  // control byte: display data follows
+  std::memcpy(out + 1, data, len);
+  return transfer(out, 1 + len);
 }
 
 void OledSsd13xx::clear() { fb::clear(buf_, sizeof(buf_)); }
@@ -139,47 +138,74 @@ void OledSsd13xx::fill_line(uint8_t page, uint8_t value) {
   fb::fill_line(buf_, cfg_.width, cfg_.height, page, value);
 }
 
+int OledSsd13xx::text(int x, int y, const char* text, fb::Font font, fb::Ink ink) {
+  return fb::text(buf_, cfg_.width, cfg_.height, x, y, text, font, ink);
+}
+
+void OledSsd13xx::rect(int x, int y, int w, int h, fb::Ink ink) {
+  fb::rect(buf_, cfg_.width, cfg_.height, x, y, w, h, ink);
+}
+
+void OledSsd13xx::line(int x0, int y0, int x1, int y1, fb::Ink ink) {
+  fb::line(buf_, cfg_.width, cfg_.height, x0, y0, x1, y1, ink);
+}
+
 void OledSsd13xx::reset() {
-  valid_pages_ = 0;
+  sync_.invalidate();
   initialized_ = false;
 }
 
 bool OledSsd13xx::flush() {
   if (!initialized_) return false;
-  // A bus fault can disturb the controller's origin/address registers, not
-  // just the page being written. Never trust any cached page after a fault.
-  auto failed = [this]() { valid_pages_ = 0; return false; };
-  // A periodic full-frame rewrite would add visible flashes and multiply I2C
-  // traffic even when only a few pixels changed. A full refresh is necessary
-  // only after init or a failed transfer, when valid_pages_ is invalidated.
-  const bool full_refresh = valid_pages_ == 0;
-  if (full_refresh) {
-    valid_pages_ = 0;
-    if (!write_cmd2(0x20, 0x02)) return failed();  // page addressing
-    // Restore the visible origin together with the full-frame recovery.
-    if (!write_cmd(0x40) || !write_cmd2(0xD3, 0x00)) return failed();
+  const uint32_t now = now_ms();
+  const bool scrub = !sync_.busy() && now - last_scrub_ms_ >= kScrubIntervalMs;
+  if (scrub) last_scrub_ms_ = now;
+  sync_.submit(scrub);
+  return true;
+}
+
+bool OledSsd13xx::service(size_t wire_bytes) {
+  if (!initialized_) return false;
+  // A bus fault can disturb the controller's origin and address registers, not
+  // just the bytes being written: afterwards nothing on the panel is trusted.
+  const auto failed = [this] {
+    sync_.invalidate();
+    origin_due_ = true;
+    return false;
+  };
+  if (!sync_.busy()) return true;
+  if (origin_due_) {
+    const uint8_t mode[] = {0x20, 0x02};         // page addressing
+    const uint8_t origin[] = {0x40, 0xD3, 0x00}; // start line 0, display offset 0
+    if (!write_cmds(mode, 2) || !write_cmds(origin, 3)) return failed();
+    origin_due_ = false;
+    return true;  // the picture starts with the next slice
   }
-  const uint8_t pages = cfg_.height / 8;
-  for (uint8_t p = 0; p < pages; ++p) {
-    const size_t base = p * cfg_.width;
-    const uint8_t mask = static_cast<uint8_t>(1u << p);
-    size_t first = 0, end = cfg_.width;
-    if (valid_pages_ & mask) {
-      while (first < end && buf_[base + first] == sent_[base + first]) ++first;
-      if (first == end) continue;
-      while (end > first && buf_[base + end - 1] == sent_[base + end - 1]) --end;
+  size_t budget = std::max<size_t>(wire_bytes, 16);
+  PanelSync::Span span;
+  while (sync_.next(buf_, kMaxData, span)) {
+    const size_t overhead = kDataOverhead + (span.address ? kAddressCost : 0);
+    // Not worth a transaction for a byte or two: the rest goes next time.
+    if (budget < overhead + std::min<size_t>(span.count, 4)) return true;
+    span.count = static_cast<uint8_t>(std::min<size_t>(span.count, budget - overhead));
+    if (span.address) {
+      const uint8_t column = static_cast<uint8_t>(cfg_.col_offset + span.first);
+      const uint8_t pointer[] = {static_cast<uint8_t>(0xB0 | span.page),
+                                 static_cast<uint8_t>(column & 0x0F),
+                                 static_cast<uint8_t>(0x10 | (column >> 4))};
+      if (!write_cmds(pointer, sizeof(pointer))) return failed();
     }
-    // Invalidate before I/O; any failure below invalidates the entire frame.
-    valid_pages_ &= static_cast<uint8_t>(~mask);
-    const uint8_t column = static_cast<uint8_t>(cfg_.col_offset + first);
-    if (!write_cmd(static_cast<uint8_t>(0xB0 | p))) return failed();
-    if (!write_cmd(static_cast<uint8_t>(column & 0x0F))) return failed();
-    if (!write_cmd(static_cast<uint8_t>(0x10 | (column >> 4)))) return failed();
-    if (!write_data(&buf_[base + first], end - first)) return failed();
-    std::memcpy(&sent_[base + first], &buf_[base + first], end - first);
-    valid_pages_ |= mask;
+    if (!write_data(&buf_[span.page * cfg_.width + span.first], span.count)) return failed();
+    sync_.sent(buf_, span);
+    budget -= overhead + span.count;
   }
   return true;
+}
+
+bool OledSsd13xx::finish() {
+  while (busy())
+    if (!service()) return false;
+  return initialized_;
 }
 
 }  // namespace drivers

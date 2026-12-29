@@ -20,9 +20,13 @@ CcPair cc_pair_for_preset(uint8_t preset, uint8_t custom_x, uint8_t custom_y);
 // neutral value smoothly instead of jumping by the deadzone's width.
 inline constexpr int16_t kAxisFullScale = 512;
 int16_t apply_deadzone(int16_t value, int16_t deadzone);
+// Shapes the travel away from the centre, the same both ways: neutral stays
+// neutral and the end stops stay full scale.
+int16_t apply_curve(int16_t value, Curve curve);
 uint8_t axis_to_cc(int16_t value, int16_t deadzone, Curve curve = Curve::Linear);
-int16_t axis_to_bend(int16_t value, int16_t deadzone);
-// A "Deadzone %" setting (0-100) as axis units, capped so some travel remains.
+int16_t axis_to_bend(int16_t value, int16_t deadzone, Curve curve = Curve::Linear);
+// A "Deadzone %" setting as axis units, capped so some travel remains.
+inline constexpr uint8_t kMaxDeadzonePercent = 90;
 int16_t deadzone_units(uint8_t percent);
 
 // Restore transient modulation state when a recipe changes.  The caller owns

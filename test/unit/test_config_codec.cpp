@@ -163,7 +163,7 @@ void build_v2_blob(uint8_t* b, app::contract::RecipeId recipe) {
 
 // Hand-rolled v3 blob builder mirroring the pre-part-2 encode() layout
 // (kVersion=3, kWireSize=128, 7-byte ChordParams block, CRC at 124) — the
-// production encoder now emits v4 directly, so migrate_v3() can only be
+// production encoder no longer emits it, so migrate_v3() can only be
 // exercised against a blob built independently, the same way a real
 // device's old NVS data would look. All-zero joy_families bytes are valid
 // defaults for every family; only the active_preset byte varies per test.
@@ -281,49 +281,94 @@ static void test_flip_preset_is_rejected_by_validate_and_encode() {
   ASSERT_EQ(n, 0u);
 }
 
-// A v4 blob written while Flip still existed carries preset byte 8. The rest
-// of that configuration is kept and the preset falls back to Macro.
-static void test_stored_v4_flip_byte_decodes_to_macro() {
-  Config in{}; in.velocity = 77; in.joy_families.cont.x_cc = 74;
-  uint8_t blob[128]{}; size_t n = 0;
-  ASSERT_TRUE(app::config::encode(in, blob, sizeof(blob), n));
-  const size_t crc_at = n - 4, preset_at = n - 5;
-  ASSERT_EQ(blob[preset_at], static_cast<uint8_t>(app::PresetId::kLead));
-  blob[preset_at] = 8;
-  write32_test(blob + crc_at, v2_crc32(blob, crc_at));
-  Config out{};
-  ASSERT_EQ(app::config::decode(blob, n, out).status, app::config::DecodeStatus::Valid);
-  ASSERT_TRUE(out.active_preset == app::PresetId::kMacro);
-  ASSERT_EQ(out.velocity, 77); ASSERT_EQ(out.joy_families.cont.x_cc, 74u);
-  // Anything past the old Flip slot is still corrupt.
-  blob[preset_at] = 9;
-  write32_test(blob + crc_at, v2_crc32(blob, crc_at));
-  ASSERT_EQ(app::config::decode(blob, n, out).status, app::config::DecodeStatus::Corrupt);
+// v5 kept v4's layout up to byte 118, so a v4 blob is a v5 one with the old
+// envelope, preset numbering and CRC position.
+static size_t build_v4_blob(uint8_t* b, const Config& in, uint8_t v4_preset) {
+  uint8_t v5[128]{}; size_t n = 0;
+  if (!app::config::encode(in, v5, sizeof(v5), n)) return 0;
+  std::memset(b, 0, 124);
+  std::memcpy(b, v5, 119);
+  b[4] = 4; b[5] = 0; b[6] = 124; b[7] = 0;
+  b[119] = v4_preset;
+  write32_test(b + 120, v2_crc32(b, 120));
+  return 124;
+}
+
+static void test_migrate_v4_renumbers_every_preset_and_keeps_the_rest() {
+  using Id = app::PresetId;
+  // v4 numbering; 8 was Flip, already withdrawn by then.
+  static constexpr Id kWant[] = {Id::kLead, Id::kBass, Id::kDrone, Id::kColors, Id::kDiscover,
+                                 Id::kVoicings, Id::kBend, Id::kMacro, Id::kMacro};
+  Config in{}; in.velocity = 77; in.roll_ms = 21; in.joy_families.cont.x_cc = 74;
+  in.joy_families.notes.octave = -1; in.joy_families.chord.palette = 6;
+  for (uint8_t old = 0; old < 9; ++old) {
+    uint8_t blob[124]; ASSERT_EQ(build_v4_blob(blob, in, old), 124u);
+    Config out{};
+    ASSERT_EQ(app::config::decode(blob, 124, out).status, app::config::DecodeStatus::Unsupported);
+    ASSERT_EQ(app::config::migrate_v4(blob, 124, out).status, app::config::DecodeStatus::Valid);
+    ASSERT_EQ(out.active_preset, kWant[old]);
+    ASSERT_EQ(out.velocity, 77); ASSERT_EQ(out.roll_ms, 21);
+    ASSERT_EQ(out.joy_families.cont.x_cc, 74u); ASSERT_EQ(out.joy_families.notes.octave, -1);
+    ASSERT_EQ(out.joy_families.chord.palette, 6u);
+    // What v4 did not have starts at its default.
+    ASSERT_FALSE(out.joy_families.chord.latch);
+    ASSERT_TRUE(out.joy_families.solo.style == app::SoloStyle::kMelodic);
+  }
+  uint8_t blob[124]; Config out{};
+  build_v4_blob(blob, in, 9);  // never a v4 preset
+  ASSERT_EQ(app::config::migrate_v4(blob, 124, out).status, app::config::DecodeStatus::Corrupt);
+  build_v4_blob(blob, in, 0); blob[9] ^= 1;  // bad CRC
+  ASSERT_EQ(app::config::migrate_v4(blob, 124, out).status, app::config::DecodeStatus::Corrupt);
+}
+
+static void test_migrate_v4_clamps_an_old_long_strum() {
+  uint8_t blob[124]; Config in{};
+  build_v4_blob(blob, in, 0);
+  blob[17] = 200;  // v4 accepted any byte here
+  write32_test(blob + 120, v2_crc32(blob, 120));
+  Config out{}; ASSERT_EQ(app::config::migrate_v4(blob, 124, out).status, app::config::DecodeStatus::Valid);
+  ASSERT_EQ(out.strum_feel, 60);
+}
+
+static void test_v5_roundtrips_solo_and_chord_latch_with_every_preset() {
+  for (uint8_t p = 0; p < static_cast<uint8_t>(app::PresetId::kCount); ++p)
+    for (bool latch : {false, true}) {
+      Config in{}; in.active_preset = static_cast<app::PresetId>(p);
+      in.joy_families.chord.latch = latch;
+      in.joy_families.notes.gesture = app::NoteGesture::kSweep;
+      in.joy_families.solo = {app::SoloStyle::kBebop, app::SoloSpeed::kTriplet, -2, true};
+      uint8_t blob[128]{}; size_t n = 0;
+      ASSERT_TRUE(app::config::encode(in, blob, sizeof(blob), n));
+      Config out{}; ASSERT_EQ(app::config::decode(blob, n, out).status, app::config::DecodeStatus::Valid);
+      ASSERT_EQ(out.active_preset, in.active_preset);
+      ASSERT_EQ(out.joy_families.chord.latch, latch);
+      ASSERT_TRUE(out.joy_families.notes.gesture == app::NoteGesture::kSweep);
+      ASSERT_TRUE(out.joy_families.solo.style == app::SoloStyle::kBebop);
+      ASSERT_TRUE(out.joy_families.solo.speed == app::SoloSpeed::kTriplet);
+      ASSERT_EQ(out.joy_families.solo.octave, -2);
+      ASSERT_TRUE(out.joy_families.solo.latch);
+    }
 }
 
 // What a device with nothing stored boots into, and what Reset restores:
 // Settings' own defaults (not Config{}'s member defaults), with the active
 // preset's family parameters recalled.
-static void test_factory_defaults_are_settings_defaults_with_lead_recalled() {
+static void test_factory_defaults_are_settings_defaults_with_solo_recalled() {
   const auto c = app::config::factory_defaults();
   ASSERT_EQ(app::contract::validate(c).error, app::contract::ValidationError::None);
-  ASSERT_EQ(c.velocity, 110); ASSERT_EQ(c.duration_ms, 240);
+  ASSERT_EQ(c.velocity, 90); ASSERT_EQ(c.duration_ms, 240);
   ASSERT_EQ(c.usb_role, app::contract::UsbRole::Device);
   ASSERT_EQ(c.clock_source, app::contract::ClockSource::Auto);
   ASSERT_EQ(c.play_trigger, 1); ASSERT_EQ(c.arp_rate, 1); ASSERT_EQ(c.strum_feel, 14); ASSERT_EQ(c.humanize, 6);
   ASSERT_TRUE(c.ble_enabled);
   ASSERT_EQ(c.key, 0u); ASSERT_EQ(c.scale, 0u);
   ASSERT_STREQ(c.key_name, "C"); ASSERT_STREQ(c.scale_name, "Major");
-  ASSERT_TRUE(c.active_preset == app::PresetId::kLead);
-  const auto lead = app::preset_defaults(app::PresetId::kLead).notes;
-  ASSERT_TRUE(c.joy_families.notes.source == app::NoteSource::kScale);
-  ASSERT_TRUE(c.joy_families.notes.gesture == app::NoteGesture::kWalk);
-  ASSERT_TRUE(c.joy_families.notes.velocity_mode == app::NoteVelocityMode::kByDistance);
-  ASSERT_TRUE(c.joy_families.notes.channel == app::NoteChannel::kLead);
-  ASSERT_TRUE(c.joy_families.notes.voices == lead.voices);
-  ASSERT_TRUE(c.joy_families.notes.sustain == lead.sustain);
-  ASSERT_EQ(c.joy_families.notes.mono, lead.mono);
-  ASSERT_EQ(c.joy_families.notes.octave, lead.octave);
+  ASSERT_TRUE(c.active_preset == app::PresetId::kSolo);
+  const auto solo = app::preset_defaults(app::PresetId::kSolo).solo;
+  ASSERT_TRUE(c.joy_families.solo.style == solo.style);
+  ASSERT_TRUE(c.joy_families.solo.speed == solo.speed);
+  ASSERT_EQ(c.joy_families.solo.octave, solo.octave);
+  ASSERT_FALSE(c.joy_families.solo.latch);
 
   // Field for field the same thing as projecting default Settings.
   const auto f = app::config::from_settings(app::Settings{});
@@ -387,7 +432,7 @@ static void test_apply_to_settings_writes_the_engine_scale_and_key_from_index() 
   ASSERT_STREQ(s.scale, "Major"); ASSERT_STREQ(jazz.scale_name, "Jazz");
 }
 
-static void test_migrate_v3_rejects_v4_blob() {
+static void test_migrate_v3_rejects_the_current_version() {
   Config in{}; uint8_t blob[128]{}; size_t n = 0;
   ASSERT_TRUE(app::config::encode(in, blob, sizeof(blob), n));
   Config out{};
@@ -417,4 +462,4 @@ static void test_migrate_v2_defaults_roll_to_off() {
   ASSERT_EQ(migrated.status, app::config::DecodeStatus::Valid);
   ASSERT_EQ(out.roll_ms, 0); ASSERT_EQ(out.roll_dir, 0);
 }
-int main() { TEST_SUITE("Config v4 codec and v1/v2/v3 migration"); RUN_TEST(test_v3_roundtrip); RUN_TEST(test_corruption_and_unknown_are_protected); RUN_TEST(test_v1_migration_preserves_arp_and_usb_policy); RUN_TEST(test_v3_roundtrip_preserves_complete_persistent_preferences); RUN_TEST(test_harp_legacy_is_explicitly_unsupported); RUN_TEST(test_runtime_projection_roundtrip_preserves_persisted_fields); RUN_TEST(test_nonfinite_legacy_is_rejected); RUN_TEST(test_v4_roundtrip_preserves_joy_families); RUN_TEST(test_v3_roundtrip_accepts_every_progression_mode_scale); RUN_TEST(test_validate_rejects_scale_past_the_last_progression_mode); RUN_TEST(test_from_settings_maps_scale_name_to_progression_mode_index); RUN_TEST(test_from_settings_defaults_unknown_scale_name_to_major); RUN_TEST(test_migrate_v3_maps_every_legacy_preset_to_a_valid_one); RUN_TEST(test_migrate_v3_folds_legacy_harmony_into_drone); RUN_TEST(test_migrate_v3_folds_legacy_arp_feel_dynamics_flip_into_macro); RUN_TEST(test_flip_preset_is_rejected_by_validate_and_encode); RUN_TEST(test_stored_v4_flip_byte_decodes_to_macro); RUN_TEST(test_factory_defaults_are_settings_defaults_with_lead_recalled); RUN_TEST(test_v1_migration_recalls_lead_and_derives_indexes); RUN_TEST(test_from_settings_maps_sharp_and_flat_keys_to_the_same_index); RUN_TEST(test_sync_names_rewrites_names_from_the_indexes); RUN_TEST(test_apply_to_settings_writes_the_engine_scale_and_key_from_index); RUN_TEST(test_migrate_v3_rejects_v4_blob); RUN_TEST(test_migrate_v2_maps_recipe_to_preset); RUN_TEST(test_migrate_v2_maps_every_recipe_to_its_preset); RUN_TEST(test_migrate_v2_rejects_v3_blob); RUN_TEST(test_migrate_v2_defaults_roll_to_off); test_print_result(); return g_fail ? 1 : 0; }
+int main() { TEST_SUITE("Config v5 codec and v1-v4 migration"); RUN_TEST(test_v3_roundtrip); RUN_TEST(test_corruption_and_unknown_are_protected); RUN_TEST(test_v1_migration_preserves_arp_and_usb_policy); RUN_TEST(test_v3_roundtrip_preserves_complete_persistent_preferences); RUN_TEST(test_harp_legacy_is_explicitly_unsupported); RUN_TEST(test_runtime_projection_roundtrip_preserves_persisted_fields); RUN_TEST(test_nonfinite_legacy_is_rejected); RUN_TEST(test_v4_roundtrip_preserves_joy_families); RUN_TEST(test_v3_roundtrip_accepts_every_progression_mode_scale); RUN_TEST(test_validate_rejects_scale_past_the_last_progression_mode); RUN_TEST(test_from_settings_maps_scale_name_to_progression_mode_index); RUN_TEST(test_from_settings_defaults_unknown_scale_name_to_major); RUN_TEST(test_migrate_v3_maps_every_legacy_preset_to_a_valid_one); RUN_TEST(test_migrate_v3_folds_legacy_harmony_into_drone); RUN_TEST(test_migrate_v3_folds_legacy_arp_feel_dynamics_flip_into_macro); RUN_TEST(test_flip_preset_is_rejected_by_validate_and_encode); RUN_TEST(test_migrate_v4_renumbers_every_preset_and_keeps_the_rest); RUN_TEST(test_migrate_v4_clamps_an_old_long_strum); RUN_TEST(test_v5_roundtrips_solo_and_chord_latch_with_every_preset); RUN_TEST(test_factory_defaults_are_settings_defaults_with_solo_recalled); RUN_TEST(test_v1_migration_recalls_lead_and_derives_indexes); RUN_TEST(test_from_settings_maps_sharp_and_flat_keys_to_the_same_index); RUN_TEST(test_sync_names_rewrites_names_from_the_indexes); RUN_TEST(test_apply_to_settings_writes_the_engine_scale_and_key_from_index); RUN_TEST(test_migrate_v3_rejects_the_current_version); RUN_TEST(test_migrate_v2_maps_recipe_to_preset); RUN_TEST(test_migrate_v2_maps_every_recipe_to_its_preset); RUN_TEST(test_migrate_v2_rejects_v3_blob); RUN_TEST(test_migrate_v2_defaults_roll_to_off); test_print_result(); return g_fail ? 1 : 0; }

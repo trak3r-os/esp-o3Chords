@@ -111,7 +111,6 @@ struct Ctx {
                                app_state.settings());
         prod::begin(ui, ctx);
         js.last_dir = -1;
-        joy_cfg.deadzone = 0;
         stub::joy_reset();
     }
 
@@ -521,6 +520,7 @@ static app::NotesParams pentatonic_params() {
 static void test_penta_north_increments_walk_index() {
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 0;
+    c.js.walk_started = true;
     c.joy_dir(2);  // N → vstep=+1
     ASSERT_EQ(c.js.walk_index, 1);
 }
@@ -528,6 +528,7 @@ static void test_penta_north_increments_walk_index() {
 static void test_penta_south_decrements_walk_index() {
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 3;
+    c.js.walk_started = true;
     c.joy_dir(6);  // S → vstep=-1
     ASSERT_EQ(c.js.walk_index, 2);
 }
@@ -542,6 +543,7 @@ static void test_penta_north_sends_note() {
 static void test_penta_south_sends_note() {
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 4;
+    c.js.walk_started = true;
     c.sink.clear();
     c.joy_dir(6);
     ASSERT_GT(c.sink.count_on(), 0);
@@ -592,6 +594,7 @@ static void test_penta_walk_wraps_past_end() {
     // walk_index=7 then N → wrap_index(8,8)=0.
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 7;
+    c.js.walk_started = true;
     c.joy_dir(2);  // N
     ASSERT_EQ(c.js.walk_index, 0);
 }
@@ -600,6 +603,7 @@ static void test_penta_walk_wraps_past_beginning() {
     // walk_index=0 then S → wrap_index(-1,8)=7.
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 0;
+    c.js.walk_started = true;
     c.joy_dir(6);  // S
     ASSERT_EQ(c.js.walk_index, 7);
 }
@@ -625,6 +629,7 @@ static void test_penta_major_minor_different_notes_at_same_index() {
     Ctx cm;
     cm.set_notes(pentatonic_params());
     cm.js.walk_index = 0;
+    cm.js.walk_started = true;
     cm.joy_dir(2);  // step to index 1
     uint8_t major_note = cm.js.last_note;
 
@@ -633,6 +638,7 @@ static void test_penta_major_minor_different_notes_at_same_index() {
     ASSERT_TRUE(cmi.edit([](contract::Config& k) { k.scale = static_cast<uint8_t>(ProgressionMode::kNaturalMinor); }));
     ASSERT_STREQ(cmi.s().scale, "Natural Minor");
     cmi.js.walk_index = 0;
+    cmi.js.walk_started = true;
     cmi.joy_dir(2);
     uint8_t minor_note = cmi.js.last_note;
 
@@ -646,6 +652,7 @@ static void test_penta_major_minor_different_notes_at_same_index() {
 static void test_penta_root_is_middle_c() {
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 7;
+    c.js.walk_started = true;
     c.joy_dir(2);  // wraps to index 0, the root
     ASSERT_EQ(c.js.walk_index, 0);
     ASSERT_EQ(c.js.last_note, 60);
@@ -667,6 +674,7 @@ static void test_penta_ne_also_steps_up() {
     // NE (dir=1) also gives vstep=+1.
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 2;
+    c.js.walk_started = true;
     c.joy_dir(1);  // NE
     ASSERT_EQ(c.js.walk_index, 3);
 }
@@ -675,6 +683,7 @@ static void test_penta_se_also_steps_down() {
     // SE (dir=7) gives vstep=-1.
     Ctx c; c.set_notes(pentatonic_params());
     c.js.walk_index = 5;
+    c.js.walk_started = true;
     c.joy_dir(7);  // SE
     ASSERT_EQ(c.js.walk_index, 4);
 }

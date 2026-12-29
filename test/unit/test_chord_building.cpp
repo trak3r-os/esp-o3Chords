@@ -214,6 +214,11 @@ static void test_min7_chord() {
   ASSERT_EQ(n.size(), (size_t)4);
   ASSERT_EQ(n[0], 60); ASSERT_EQ(n[1], 63); ASSERT_EQ(n[2], 67); ASSERT_EQ(n[3], 70);
 }
+static void test_min_maj7_chord() {
+  auto n = chord_notes("A", "Major", 1, "min-maj7");
+  ASSERT_EQ(n.size(), (size_t)4);
+  ASSERT_EQ(n[0], 69); ASSERT_EQ(n[1], 72); ASSERT_EQ(n[2], 76); ASSERT_EQ(n[3], 80);
+}
 // ---------------------------------------------------------------------------
 // Voicing spread — eight styles against a worked reference table (Cmaj7).
 // ---------------------------------------------------------------------------
@@ -602,6 +607,7 @@ int main() {
   RUN_TEST(test_maj7_chord);
   RUN_TEST(test_dom7_chord);
   RUN_TEST(test_min7_chord);
+  RUN_TEST(test_min_maj7_chord);
 
   TEST_SUITE("Voicing spread — eight styles");
   RUN_TEST(test_voicing_close);

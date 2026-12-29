@@ -9,11 +9,27 @@
 
 namespace app {
 
+// The Harp preset's hand on the strings.
+struct HarpState {
+  static constexpr uint8_t kStrings = 12;
+  int8_t cursor = -1;         // string under the stick, -1 with the hand lifted
+  bool returning = false;     // the stick is springing back: strings stay silent
+  bool through_rest = false;  // ...and has reached the centre since
+  bool wait_rest = false;     // the stick must come back to the centre first
+  uint32_t active_ms = 0;     // last crossing, or arrival at the centre
+  uint32_t next_pluck_ms = 0; // when the strings already on their way have sounded
+  // What was plucked last on each string and until when it rings (screen).
+  std::array<uint8_t, kStrings> ring_note{};
+  std::array<uint32_t, kStrings> ring_until{};
+};
+
 struct JoystickState {
   // Core
   JoystickPlayMode mode = JoystickPlayMode::kQuality;
   uint8_t quality_map_index = 0;
   bool quality_retrigger = false;
+  // True while any live preset (Morph, Pulse, Solo) keeps going with the stick
+  // released; `latched_dir` is the direction Morph and Pulse keep.
   bool latch_active = false;
   int8_t latched_dir = -1;
   bool last_btn = false;
@@ -24,6 +40,16 @@ struct JoystickState {
   int8_t keypad_dir = -1;
   int16_t raw_x = 0;  // centered ADC X value for XY graph
   int16_t raw_y = 0;  // centered ADC Y value for XY graph
+  // Movement since the previous pass (process_joystick). `speed` is in axis
+  // units per ms, negative when unknown; `outward` is the change of the
+  // deflection, negative on the way back to the centre.
+  int16_t motion_x = 0;
+  int16_t motion_y = 0;
+  uint32_t motion_ms = 0;
+  uint16_t motion_elapsed = 0;  // ms between the last two passes, 0 when unknown
+  bool motion_valid = false;
+  float stick_speed = -1.0f;
+  float stick_outward = 0.0f;
 
   // Pitch bend
   int16_t last_bend = 0;
@@ -43,6 +69,7 @@ struct JoystickState {
 
   // Walk state (NOTES, Gesture=walk)
   uint8_t walk_index = 0;
+  bool walk_started = false;  // the note at walk_index has been played
 
   // Browse state (CHORD active direction / degree tracking)
   uint8_t browse_index = 0;
@@ -60,23 +87,32 @@ struct JoystickState {
   util::FixedVec<contract::VoiceToken, 8> drone_tokens[8];
   uint8_t drone_channels[8] = {};
 
+  // Live presets (joy_live.cpp): Harp, Morph, Pulse, Solo.
+  HarpState harp{};
+  bool latch_cancelled = false;   // the push that ended a latch does nothing else
+  float push_level = 0.0f;        // how far the stick is, or was last, pushed: 0..1
+  uint32_t push_level_ms = 0;
+  bool morph_applied = false;     // the modifier's quality is Morph's
+  bool pulse_running = false;
+  uint8_t pulse_velocity = 0;
+  uint32_t pulse_harmony = 0;     // fingerprint of everything that shapes the chord
+  bool solo_running = false;      // latched: improvises with the stick released
+  bool solo_flick_stops = false;  // this push began while it was already running
+  uint32_t solo_push_ms = 0;
+  bool clock_running = false;     // external transport, to notice its Stop
+
   // CONT family: last CC values sent per axis, for change-only dedup.
   int16_t cc_last_x = -1;
   int16_t cc_last_y = -1;
 
   // CHORD family, Moves=voicing.
-  uint8_t voicing_selection = 0; // 0=root,1=1st inv,2=2nd inv,3=drop2,4=open,5=shell,6=spread,7=reset
+  uint8_t voicing_selection = 0; // engine::VoicingSpread
   bool voicing_auto_reset = true;// Reset voicing when chord changes
 
   // CHORD family, Order=ranking: tension-sorted quality slots
   // (discover_rebuild_slots), one per compass direction (kDiscoverMap ranks
   // all 8 directions; none is reserved for a suggestion).
   const char* discover_slots[8] = {};   // 8 tension-sorted qualities (0=least tense)
-  uint8_t discover_tension[8] = {};     // tension level per slot (0,1,2+)
-  uint8_t discover_consonance[8] = {};  // consonance score per slot (0-100)
-
-  // Modal interchange hint (set by discover_rebuild_slots)
-  const char* modal_hint = nullptr;     // e.g. "Dorian" if borrowed chord detected
 
   // Improvements
   bool joy_vel_enabled = false;           // (C) velocity-from-distance
@@ -92,10 +128,5 @@ struct JoystickState {
   int32_t param_saved_value[4] = {};
   bool param_axis_active[4] = {};
 };
-
-// Tension level thresholds for OLED display.
-inline constexpr uint8_t kTensionGreen  = 0;  // fully diatonic
-inline constexpr uint8_t kTensionYellow = 1;  // 1 chromatic tone
-// anything >= 2 is red
 
 }  // namespace app

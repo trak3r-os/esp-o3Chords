@@ -32,10 +32,11 @@ class Storage {
 
   // Saving is refused after a load found stored settings it could not read
   // (corrupt, or written by a newer firmware), so they are not overwritten
-  // behind the user's back. A deliberate Reset is the user's decision to
-  // replace them: allow_overwrite() lifts the block.
+  // behind the user's back, or when the store could not be opened at all. A
+  // deliberate Reset is the user's decision to replace what is there:
+  // allow_overwrite() lifts the block, erasing the store if it is unusable.
   bool writes_blocked() const { return settings_write_blocked_; }
-  void allow_overwrite() { settings_write_blocked_ = false; }
+  bool allow_overwrite();
 
  private:
   nvs_handle_t nvs_handle_ = 0;

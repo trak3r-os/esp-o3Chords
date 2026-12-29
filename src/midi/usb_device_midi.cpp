@@ -1,5 +1,6 @@
 #include "midi/usb_device_midi.h"
 #include "engine/midi_clock.h"
+#include "midi/midi_wire.h"
 #include "esp_log.h"
 
 #if __has_include("esp_mac.h")
@@ -164,145 +165,62 @@ void UsbDeviceMidi::loop() {
 
   bool mounted = tud_midi_mounted();
   if (mounted != connected_) {
-    if (!mounted) { needs_panic_ = true; panic_step_ = 0; }
     connected_ = mounted;
     ESP_LOGI(TAG, "USB Device MIDI %s", mounted ? "connected" : "disconnected");
   }
 
-  if (needs_panic_ && connected_) {
-    needs_panic_ = false;
-    send_panic();
-    // send_panic() re-arms needs_panic_ while the host is not draining the
-    // endpoint; report only a recovery that actually went out.
-    if (!needs_panic_ && panic_step_ == 0) ESP_LOGI(TAG, "Sent stuck-note recovery after USB reconnect");
-  }
+  service_recovery();
 
   uint8_t packet[4];
   while (tud_midi_available()) {
-    if (tud_midi_packet_read(packet)) {
-      ESP_LOGD(TAG, "Received MIDI: CIN=%02x Status=%02x Data1=%02x Data2=%02x",
-               packet[0] & 0x0F, packet[1], packet[2], packet[3]);
-
-      // Forward system realtime clock bytes to MidiClock.
-      const uint8_t status = packet[1];
-      if (midi_clock_ && status >= 0xF8 && status <= 0xFC) {
-        midi_clock_->feed_byte(status, engine::ClockSource::kUsb);
-      }
-    } else {
-      break;
-    }
+    if (!tud_midi_packet_read(packet)) break;
+    if (!midi_clock_) continue;
+    uint8_t realtime[3];
+    const size_t count = usb_realtime(packet, realtime);
+    for (size_t i = 0; i < count; ++i) midi_clock_->feed_byte(realtime[i], engine::ClockSource::kUsb);
   }
 #endif
 }
 
 app::contract::TransportState UsbDeviceMidi::transport_state() const {
   if (!enabled_) return app::contract::TransportState::Disabled;
-  if (!connected_) return app::contract::TransportState::Disconnected;
-  if (needs_panic_ || panic_step_ != 0) return app::contract::TransportState::Recovering;
-  return app::contract::TransportState::Connected;
+  return RecoveringSink::transport_state();
 }
 
 void UsbDeviceMidi::enable(bool enabled) {
-  if (enabled_ && !enabled) {
-    send_panic();  // Send while the transport is still enabled.
-    needs_panic_ = true;  // Also recover on re-enable if delivery was interrupted.
+  // Settings are re-applied on every edit; only a change matters.
+  if (enabled == enabled_) return;
+  if (!enabled) {
+    silence_peer();
+    // Sixteen channels are more than the endpoint takes at once.
+    for (int i = 0; i < 20 && transport_state() == app::contract::TransportState::Recovering; ++i) {
+      vTaskDelay(pdMS_TO_TICKS(2));
+      service_recovery();
+    }
   }
   enabled_ = enabled;
   ESP_LOGI(TAG, "USB Device MIDI %s", enabled ? "enabled" : "disabled");
 }
 
-void UsbDeviceMidi::send_panic() {
-  // Resume at the first unsent message; restarting at channel 0 can starve
-  // later channels indefinitely when the transport FIFO is small.
-  while (panic_step_ < 48) {
-    const uint8_t ch = panic_step_ / 3;
-    const uint8_t kind = panic_step_ % 3;
-    const uint8_t status = (kind == 2 ? 0xE0 : 0xB0) | ch;
-    const uint8_t data1 = kind == 0 ? 123 : (kind == 1 ? 120 : 0);
-    const uint8_t data2 = kind == 2 ? 64 : 0;
-    if (!send_usb_midi_packet(0, status, data1, data2)) {
-      needs_panic_ = true;
-      return;
-    }
-    ++panic_step_;
-  }
-  panic_step_ = 0;
-}
-
-bool UsbDeviceMidi::send_usb_midi_packet(uint8_t cable_num, uint8_t status, uint8_t data1, uint8_t data2) {
-#if !HAVE_TINYUSB
-  (void)cable_num;
-  (void)status;
-  (void)data1;
-  (void)data2;
-  last_result_ = app::contract::SendResult::Disconnected;
-  return false;
+bool UsbDeviceMidi::link_ready() const {
+#if HAVE_TINYUSB
+  return enabled_ && initialized_ && tud_midi_mounted();
 #else
-  if (!enabled_ || !initialized_ || !tud_midi_mounted()) {
-    // A send can notice the unplug before loop() does; the notes that were
-    // sounding still need the recovery when the cable comes back.
-    if (connected_) { needs_panic_ = true; panic_step_ = 0; }
-    connected_ = false;
-    last_result_ = app::contract::SendResult::Disconnected;
-    return false;
-  }
-
-  uint8_t packet[4] = {
-      static_cast<uint8_t>((cable_num << 4) | (status >> 4)),
-      static_cast<uint8_t>(status),
-      static_cast<uint8_t>(data1),
-      static_cast<uint8_t>(data2),
-  };
-
-  // Packet writes are atomic; retrying a partial stream could corrupt MIDI.
-  if (!tud_midi_packet_write(packet)) {
-    needs_panic_ = true;
-    last_result_ = app::contract::SendResult::Backpressure;
-    return false;
-  }
-  last_result_ = app::contract::SendResult::Accepted;
-  return true;
+  return false;
 #endif
 }
 
-void UsbDeviceMidi::send_note_on(uint8_t channel, uint8_t note, uint8_t velocity) {
-  if (transport_state() == app::contract::TransportState::Recovering) {
-    last_result_ = app::contract::SendResult::Backpressure;
-    return;
-  }
-  send_usb_midi_packet(0,
-                       static_cast<uint8_t>(0x90 | (channel & 0x0F)),
-                       static_cast<uint8_t>(note & 0x7F),
-                       static_cast<uint8_t>(velocity & 0x7F));
-}
-
-void UsbDeviceMidi::send_note_off(uint8_t channel, uint8_t note, uint8_t velocity) {
-  send_usb_midi_packet(0,
-                       static_cast<uint8_t>(0x80 | (channel & 0x0F)),
-                       static_cast<uint8_t>(note & 0x7F),
-                       static_cast<uint8_t>(velocity & 0x7F));
-}
-
-void UsbDeviceMidi::send_pitch_bend(uint8_t channel, int16_t value) {
-  // Convert signed value to 14-bit unsigned (0-16383, center=8192)
-  uint16_t bend_value = static_cast<uint16_t>(value + 8192) & 0x3FFF;
-
-  send_usb_midi_packet(0,
-                       static_cast<uint8_t>(0xE0 | (channel & 0x0F)),
-                       static_cast<uint8_t>(bend_value & 0x7F),
-                       static_cast<uint8_t>((bend_value >> 7) & 0x7F));
-}
-
-void UsbDeviceMidi::send_control_change(uint8_t channel, uint8_t controller, uint8_t value) {
-  send_usb_midi_packet(0,
-                       static_cast<uint8_t>(0xB0 | (channel & 0x0F)),
-                       controller,
-                       value);
-}
-
-void UsbDeviceMidi::send_channel_pressure(uint8_t channel, uint8_t value) {
-  // CIN 0xD: a two-byte message, third data byte unused.
-  send_usb_midi_packet(0, static_cast<uint8_t>(0xD0 | (channel & 0x0F)), value & 0x7F, 0);
+bool UsbDeviceMidi::write_message(const uint8_t* message, size_t size) {
+#if HAVE_TINYUSB
+  // For channel messages the Code Index Number is the status nibble.
+  const uint8_t packet[4] = {static_cast<uint8_t>(message[0] >> 4), message[0], message[1],
+                             size > 2 ? message[2] : uint8_t{0}};
+  return tud_midi_packet_write(packet);
+#else
+  (void)message;
+  (void)size;
+  return false;
+#endif
 }
 
 }  // namespace midi

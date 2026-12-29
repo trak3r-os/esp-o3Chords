@@ -36,14 +36,14 @@ static void production_edits_update_one_config_and_revision() {
 
 static void recipe_and_overrides_are_in_snapshot() {
   // "Recipe" walks the factory presets; default is
-  // kLead(0), so one step forward lands on kBass(1). JoystickXTarget is a
+  // kSolo, so one step forward lands on kHarp. JoystickXTarget is a
   // vestigial wire-compat field no preset touches any more, so it just
   // starts from its own default (1) and takes the delta directly.
   RevisionContext c;
   c.edit(app::contract::ParamId::JoystickRecipe);
   c.edit(app::contract::ParamId::JoystickXTarget, 10);
   auto snapshot = app::prod::model_snapshot(c.input, c.ui);
-  ASSERT_EQ(snapshot.config.active_preset, app::PresetId::kBass);
+  ASSERT_EQ(snapshot.config.active_preset, app::PresetId::kHarp);
   ASSERT_EQ(snapshot.config.joystick.x_target, 11u);
   ASSERT_EQ(snapshot.settings_revision, 2u);
 }

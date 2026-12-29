@@ -32,6 +32,7 @@ enum class RollDirection : uint8_t {
 
 class Performer {
  public:
+  static constexpr int kAccent = 15;  // how much louder an accented attack is
   void set_humanize_ms(uint16_t value) { humanize_ms_ = value; }
   void set_swing_percent(uint8_t value) { swing_percent_ = value; }
   void set_strum_ms(uint16_t value) { strum_ms_ = value; }
@@ -58,6 +59,15 @@ class Performer {
 
   std::vector<NoteEvent> render_step(const std::vector<uint8_t>& notes, uint8_t velocity, uint8_t channel) const;
 
+  // Whether the Accent setting picks an attack of a rhythm: `beat` is the beat
+  // of the bar it stands on (0-3) or -1, `index` its place in the run.
+  bool accents(int beat, size_t index) const;
+  // How loud one note is played: accented or not, then Velocity random.
+  uint8_t play_velocity(int velocity, bool accented = false) const;
+  // Humanize for one note: up to half the setting early or late, and up to
+  // half of `at_most_ms`.
+  int32_t jitter_ms(uint32_t at_most_ms = UINT32_MAX) const;
+
  private:
   uint16_t humanize_ms_ = 0;
   uint8_t swing_percent_ = 0;
@@ -67,7 +77,7 @@ class Performer {
   float strum_speed_ = 1.0f;
   StrumRhythm strum_rhythm_ = StrumRhythm::kNone;
   uint8_t velocity_random_ = 0;    // 0-30: random velocity deviation range
-  uint8_t accent_pattern_ = 0;     // 0=off, 1=downbeat, 2=backbeat, 3=every4th
+  uint8_t accent_pattern_ = 0;     // 0=off, 1=downbeat, 2=backbeat, 3=every 4th attack
   uint8_t roll_ms_ = 0;            // 0-60ms per-voice offset; 0 = off
   RollDirection roll_direction_ = RollDirection::kUp;
   mutable bool strum_alternate_state_ = false;  // For kBoth mode

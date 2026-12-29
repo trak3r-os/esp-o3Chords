@@ -113,6 +113,20 @@ inline const char* progression_mode_engine_scale(ProgressionMode mode) {
   }
 }
 
+// The scale a melody over a mode's chords wants, for the presets that play
+// lines (Lead, Bass, Harp, Solo). The same as the engine's scale except where
+// a genre borrows its home chord from elsewhere: those run on Major's degrees
+// but do not sound major.
+inline const char* progression_mode_melody_scale(ProgressionMode mode) {
+  switch (mode) {
+    case ProgressionMode::kBlues:    return "Minor Blues";     // over I7 IV7 V7
+    case ProgressionMode::kFunk:     return "Mixolydian";      // I7 IV7 bVII7
+    case ProgressionMode::kTrap:     return "Natural Minor";   // i bVI bVII iv
+    case ProgressionMode::kFlamenco: return "Harmonic Minor";  // i bVII bVI V7
+    default: return progression_mode_engine_scale(mode);
+  }
+}
+
 // ============================================================================
 // Joystick quality maps
 // ============================================================================

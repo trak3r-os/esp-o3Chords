@@ -117,14 +117,15 @@ static void test_held_arp_schedules_notes_on_ticks() {
   ASSERT_FALSE(sink.note_ons().empty());
 }
 
-static void test_external_arp_does_not_attack_without_lock() {
+static void test_external_arp_only_answers_the_key_without_lock() {
   midi::Router router; CaptureSink sink; engine::Engine eng;
   setup_arp_engine(eng, router, sink);
   eng.midi_clock().set_mode(engine::ClockMode::kExternal);
   uint64_t t = 0; g_test_time_us = 0; eng.loop();
   eng.trigger_step(0, engine::TriggerMode::kHeld);
-  advance_ms(eng, t, 300);
-  ASSERT_TRUE(sink.note_ons().empty());
+  advance_ms(eng, t, 3000);
+  ASSERT_EQ(sink.note_ons().size(), size_t(1));  // the key itself is always heard
+  ASSERT_EQ(sink.count("off", sink.note_ons()[0]), 1);
 }
 
 static void test_external_arp_relock_rebases_without_burst() {
@@ -511,7 +512,7 @@ static void test_held_arp_empty_sequence_guard() {
 int main() {
   TEST_SUITE("service_held — held arp scheduling");
   RUN_TEST(test_held_arp_schedules_notes_on_ticks);
-  RUN_TEST(test_external_arp_does_not_attack_without_lock);
+  RUN_TEST(test_external_arp_only_answers_the_key_without_lock);
   RUN_TEST(test_external_arp_relock_rebases_without_burst);
   RUN_TEST(test_held_arp_release_stops_notes);
   RUN_TEST(test_held_arp_fires_first_note_immediately);

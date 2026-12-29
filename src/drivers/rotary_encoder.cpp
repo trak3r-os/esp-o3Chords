@@ -79,20 +79,15 @@ void RotaryEncoder::poll(std::vector<RotaryEvent>& events, uint32_t now_ms) {
   if (!ok_) return;
 
   int32_t edge_delta = 0;
+  uint8_t ab_state = 0;
   portENTER_CRITICAL(&g_rotary_mux);
+  // Interrupts wait while the flash is being written, and the last edge of a
+  // click may have come and gone meanwhile.
+  track(read_ab_state());
   edge_delta = edge_accum_;
   edge_accum_ = 0;
+  ab_state = last_ab_state_;
   portEXIT_CRITICAL(&g_rotary_mux);
-
-  // Realign to the detent: a bounced or missed edge leaves a partial count
-  // behind, which would make every later click register one edge early or
-  // late (or the first click after it do nothing). Once the knob has rested,
-  // a partial count is noise, not half a click.
-  if (edge_delta != 0) {
-    last_edge_ms_ = now_ms;
-  } else if (detent_accum_ != 0 && (now_ms - last_edge_ms_) >= kDetentRealignMs) {
-    detent_accum_ = 0;
-  }
 
   detent_accum_ += edge_delta;
   while (detent_accum_ >= cfg_.edges_per_detent) {
@@ -102,6 +97,23 @@ void RotaryEncoder::poll(std::vector<RotaryEvent>& events, uint32_t now_ms) {
   while (detent_accum_ <= -static_cast<int32_t>(cfg_.edges_per_detent)) {
     events.push_back({RotaryEventType::kTurn, -1});
     detent_accum_ += cfg_.edges_per_detent;
+  }
+  if (!detent_known_) {
+    // Nobody is turning yet: this is where the knob rests, with both contacts
+    // open on most parts and closed on some. What was counted until now is the
+    // lines settling after power-up.
+    detent_known_ = true;
+    if (ab_state == 0b00) detent_state_ = 0b00;
+    detent_accum_ = 0;
+  }
+  // The knob passes its resting state once per click, with no count left over
+  // unless an edge was missed. Round to the click it was, so that neither this
+  // step is lost nor the following ones come early. Between detents the count
+  // is kept, however slowly the knob is turned.
+  if (ab_state == detent_state_ && detent_accum_ != 0) {
+    if (detent_accum_ * 2 >= cfg_.edges_per_detent) events.push_back({RotaryEventType::kTurn, 1});
+    else if (detent_accum_ * 2 <= -static_cast<int32_t>(cfg_.edges_per_detent)) events.push_back({RotaryEventType::kTurn, -1});
+    detent_accum_ = 0;
   }
 
   const bool raw = read_button_pressed();
@@ -132,21 +144,17 @@ void RotaryEncoder::poll(std::vector<RotaryEvent>& events, uint32_t now_ms) {
 }
 
 void RotaryEncoder::isr_trampoline(void* arg) {
-  static_cast<RotaryEncoder*>(arg)->handle_edge_isr();
+  auto* self = static_cast<RotaryEncoder*>(arg);
+  portENTER_CRITICAL_ISR(&g_rotary_mux);
+  self->track(self->read_ab_state());
+  portEXIT_CRITICAL_ISR(&g_rotary_mux);
 }
 
-void RotaryEncoder::handle_edge_isr() {
-  const uint8_t state = read_ab_state();
-  const uint8_t transition = static_cast<uint8_t>((last_ab_state_ << 2) | state);
-  int8_t delta = transition_delta(transition);
-  if (cfg_.invert_direction) delta = static_cast<int8_t>(-delta);
-  last_ab_state_ = state;
-
-  if (delta != 0) {
-    portENTER_CRITICAL_ISR(&g_rotary_mux);
-    edge_accum_ += delta;
-    portEXIT_CRITICAL_ISR(&g_rotary_mux);
-  }
+// Caller holds g_rotary_mux.
+void RotaryEncoder::track(uint8_t ab_state) {
+  const int8_t delta = transition_delta(static_cast<uint8_t>((last_ab_state_ << 2) | ab_state));
+  edge_accum_ += cfg_.invert_direction ? -delta : delta;
+  last_ab_state_ = ab_state;
 }
 
 uint8_t RotaryEncoder::read_ab_state() const {

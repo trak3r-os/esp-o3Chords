@@ -17,6 +17,8 @@ fi
   -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER=g++ \
   -DCMAKE_CXX_FLAGS="-Wno-unused-variable"
-"$CMAKE" --build "$BUILD_DIR" -j4
+# Half the cores: fast, and the machine stays usable while it builds.
+JOBS="${JOBS:-$(( ($(nproc 2>/dev/null || echo 4) + 1) / 2 ))}"
+"$CMAKE" --build "$BUILD_DIR" -j"$JOBS"
 [ "${1:-}" = "--build-only" ] && exit 0
-"$CTEST" --test-dir "$BUILD_DIR" --output-on-failure
+"$CTEST" --test-dir "$BUILD_DIR" -j"$JOBS" --output-on-failure

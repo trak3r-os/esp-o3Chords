@@ -18,7 +18,7 @@ bool valid_axis(const app::ParamAxis& a) {
 
 bool valid_joy_families(const app::JoyFamilyState& f) {
   const auto& n = f.notes;
-  if (n.source > app::NoteSource::kPentatonic || n.gesture > app::NoteGesture::kWalk ||
+  if (n.source > app::NoteSource::kPentatonic || n.gesture > app::NoteGesture::kSweep ||
       n.voices > app::NoteVoices::kChord || n.sustain > app::NoteSustain::kLatch ||
       n.velocity_mode > app::NoteVelocityMode::kByDistance ||
       n.channel > app::NoteChannel::kLead || n.octave < -2 || n.octave > 2)
@@ -29,6 +29,10 @@ bool valid_joy_families(const app::JoyFamilyState& f) {
   const auto& k = f.cont;
   if (k.x_target > app::ContTarget::kAftertouch || k.y_target > app::ContTarget::kAftertouch ||
       k.bend_snap > app::ContBendSnap::kOff)
+    return false;
+  const auto& o = f.solo;
+  if (o.style >= app::SoloStyle::kCount || o.speed >= app::SoloSpeed::kCount ||
+      o.octave < -2 || o.octave > 2)
     return false;
   const auto& p = f.param;
   if (!valid_axis(p.up_down) || !valid_axis(p.left_right) ||
@@ -55,7 +59,7 @@ ValidationResult validate(const Config& c) {
       c.solo_velocity == 0 || c.solo_velocity > 127 ||
       c.solo_note_length_ms < 20 || c.solo_note_length_ms > 4000 ||
       c.velocity_random > 30 || c.accent_pattern > 3 ||
-      c.voice_leading_complexity > 100)
+      c.voice_leading_complexity > 100 || c.strum_feel > 60)
     return {ValidationError::Range, 6};
   if (!std::isfinite(c.bpm) || c.bpm < 20.0f || c.bpm > 300.0f || c.play_trigger > 2 ||
       c.arp_gate_percent < 1 || c.arp_gate_percent > 100 || c.strum_rhythm > 4 ||
@@ -75,16 +79,17 @@ ValidationResult validate(const Config& c) {
 namespace app::config {
 namespace {
 
-constexpr size_t kWireSize = 124;
+constexpr size_t kWireSize = 128;
 // Bytes 81-82: roll_ms/roll_dir (same offsets as in the v3 layout, which
 // migrate_v3() reads unchanged).
-// Bytes 83-118: the four JoyFamilyState family parameter sets (v4 —
-// ChordParams is 3 bytes here, where v3 stored 7 including explore/moves/
-// apply/on_center, so this block is 4 bytes shorter than v3's). Byte 119:
-// active_preset, followed by the CRC. Sized from the structs, not estimated.
+// Bytes 83-118: the NOTES, CHORD, CONT and PARAM parameter sets, laid out as in
+// v4. Bytes 119-122: SOLO. Byte 123 packs the active preset (low 7 bits) and
+// ChordParams::latch (top bit), followed by the CRC.
 constexpr size_t kJoyFamiliesOffset = 83;
-constexpr size_t kActivePresetOffset = 119;
-constexpr size_t kCrcOffset = 120;
+constexpr size_t kSoloOffset = 119;
+constexpr size_t kActivePresetOffset = 123;
+constexpr size_t kCrcOffset = 124;
+constexpr uint8_t kChordLatchBit = 0x80;
 
 uint32_t read32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 void write32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (i * 8)); }
@@ -118,6 +123,8 @@ void write_joy_families(uint8_t* b, const app::JoyFamilyState& f) {
     b[i++] = static_cast<uint8_t>(a->hold); b[i++] = static_cast<uint8_t>(a->amount);
   }
   b[i++] = f.param.retrigger_on_change;
+  b[kSoloOffset] = static_cast<uint8_t>(f.solo.style); b[kSoloOffset + 1] = static_cast<uint8_t>(f.solo.speed);
+  b[kSoloOffset + 2] = static_cast<uint8_t>(f.solo.octave); b[kSoloOffset + 3] = f.solo.latch;
 }
 
 // Bytes 0-80 mean the same thing in v2 and v3 — v3 only appended fields
@@ -142,9 +149,9 @@ void read_common_fields(const uint8_t* b, contract::Config& c) {
 
 }  // namespace
 
-// Migration table for v2 blobs: maps each v2 RecipeId straight onto its v4
-// preset (the v3-only presets kHarmony/kArp/kFeel/kDynamics don't exist in
-// v4, so there is no intermediate stop). Sub-modes that lived in runtime
+// Migration table for v2 blobs: maps each v2 RecipeId straight onto its
+// current preset (the v3-only presets kHarmony/kArp/kFeel/kDynamics are gone,
+// so there is no intermediate stop). Sub-modes that lived in runtime
 // JoystickState (not on the wire) aren't decidable here — Melody picks sub A
 // (Gesture=walk) and Drone picks note. Interval/Harmony additionally need
 // apply_legacy_harmony_override() on top of kDrone's factory defaults
@@ -177,6 +184,7 @@ app::PresetId preset_for_recipe_v2(contract::RecipeId r) {
 
 namespace {
 
+// The four families v4 already had; v5 appended SOLO after them.
 void read_joy_families(const uint8_t* b, app::JoyFamilyState& f) {
   size_t i = kJoyFamiliesOffset;
   auto& n = f.notes;
@@ -212,6 +220,8 @@ void recall_preset(app::JoyFamilyState& state, app::PresetId preset) {
     case app::JoyFamily::kChord: state.chord = defaults.chord; break;
     case app::JoyFamily::kCont:  state.cont = defaults.cont; break;
     case app::JoyFamily::kParam: state.param = defaults.param; break;
+    // Solo has its family to itself, so the player's style can wait there.
+    case app::JoyFamily::kSolo:  break;
     default: break;
   }
 }
@@ -242,7 +252,8 @@ bool encode(const contract::Config& c, uint8_t* b, size_t cap, size_t& written) 
   b[80] = c.joystick_flip_v;
   b[81] = c.roll_ms; b[82] = c.roll_dir;
   write_joy_families(b, c.joy_families);
-  b[kActivePresetOffset] = static_cast<uint8_t>(c.active_preset);
+  b[kActivePresetOffset] = static_cast<uint8_t>(static_cast<uint8_t>(c.active_preset) |
+                                                (c.joy_families.chord.latch ? kChordLatchBit : 0));
   write32(b + kCrcOffset, crc32(b, kCrcOffset)); written = kWireSize; return true;
 }
 
@@ -256,12 +267,50 @@ DecodeResult decode(const uint8_t* b, size_t size, contract::Config& out) {
   read_common_fields(b, c);
   c.roll_ms = b[81]; c.roll_dir = b[82];
   read_joy_families(b, c.joy_families);
-  c.active_preset = static_cast<app::PresetId>(b[kActivePresetOffset]);
-  // Preset 8 was Flip in the previous v4 layout. Keep the rest of the saved
-  // configuration and fall back to the last available continuous recipe.
-  if (b[kActivePresetOffset] == 8) c.active_preset = app::PresetId::kMacro;
+  auto& solo = c.joy_families.solo;
+  solo.style = static_cast<app::SoloStyle>(b[kSoloOffset]); solo.speed = static_cast<app::SoloSpeed>(b[kSoloOffset + 1]);
+  solo.octave = static_cast<int8_t>(b[kSoloOffset + 2]); solo.latch = b[kSoloOffset + 3];
+  c.active_preset = static_cast<app::PresetId>(b[kActivePresetOffset] & ~kChordLatchBit);
+  c.joy_families.chord.latch = (b[kActivePresetOffset] & kChordLatchBit) != 0;
   if (contract::validate(c).error != contract::ValidationError::None) return {DecodeStatus::Corrupt, kVersion};
   out = c; return {DecodeStatus::Valid, kVersion};
+}
+
+namespace {
+// v4's PresetId numbering, frozen here because v5 renumbered the live enum.
+// Value 8 was Flip, which v4 had already withdrawn.
+app::PresetId preset_v4_to_v5(uint8_t v4) {
+  static constexpr app::PresetId kTable[] = {
+      app::PresetId::kLead, app::PresetId::kBass, app::PresetId::kDrone,
+      app::PresetId::kColors, app::PresetId::kDiscover, app::PresetId::kVoicings,
+      app::PresetId::kBend, app::PresetId::kMacro, app::PresetId::kMacro};
+  return v4 < sizeof(kTable) / sizeof(kTable[0]) ? kTable[v4] : app::PresetId::kCount;
+}
+
+// Up to v4 the Strum feel row could only store 0-4 while the value has always
+// been milliseconds between notes, so anything above the new ceiling can only
+// come from an even older blob; keep it playable instead of rejecting it all.
+void clamp_legacy_strum(contract::Config& c) { c.strum_feel = std::min<uint8_t>(c.strum_feel, 60); }
+}  // namespace
+
+DecodeResult migrate_v4(const uint8_t* b, size_t size, contract::Config& out) {
+  constexpr uint16_t kVersionV4 = 4;
+  constexpr size_t kWireSizeV4 = 124;
+  constexpr size_t kActivePresetOffsetV4 = 119;
+  constexpr size_t kCrcOffsetV4 = 120;
+  if (!b || size < 8) return {DecodeStatus::Corrupt, 0};
+  if (read32(b) != kMagic) return {DecodeStatus::Unsupported, read16(b + 4)};
+  if (read16(b + 4) != kVersionV4) return {DecodeStatus::Unsupported, read16(b + 4)};
+  if (size != kWireSizeV4 || read16(b + 6) != kWireSizeV4 || read32(b + kCrcOffsetV4) != crc32(b, kCrcOffsetV4))
+    return {DecodeStatus::Corrupt, kVersionV4};
+  contract::Config c{};
+  read_common_fields(b, c);
+  clamp_legacy_strum(c);
+  c.roll_ms = b[81]; c.roll_dir = b[82];
+  read_joy_families(b, c.joy_families);
+  c.active_preset = preset_v4_to_v5(b[kActivePresetOffsetV4]);
+  if (contract::validate(c).error != contract::ValidationError::None) return {DecodeStatus::Corrupt, kVersionV4};
+  out = c; return {DecodeStatus::Valid, kVersionV4};
 }
 
 DecodeResult migrate_v2(const uint8_t* b, size_t size, contract::Config& out) {
@@ -275,6 +324,7 @@ DecodeResult migrate_v2(const uint8_t* b, size_t size, contract::Config& out) {
     return {DecodeStatus::Corrupt, kVersionV2};
   contract::Config c{};
   read_common_fields(b, c);
+  clamp_legacy_strum(c);
   c.active_preset = preset_for_recipe_v2(c.joystick.recipe_id);
   c.joy_families = {};
   recall_preset(c.joy_families, c.active_preset);
@@ -288,8 +338,7 @@ DecodeResult migrate_v2(const uint8_t* b, size_t size, contract::Config& out) {
 
 namespace {
 // v3's PresetId numbering, frozen here since the live app::PresetId enum
-// drops kHarmony/kArp/kFeel/kDynamics in v4 and every value after them
-// shifts down — migrate_v3() must decode a stored byte against this OLD
+// has since dropped kHarmony/kArp/kFeel/kDynamics and been renumbered — migrate_v3() must decode a stored byte against this OLD
 // layout, never the current enum.
 enum class PresetIdV3 : uint8_t {
   kLead = 0, kBass = 1, kHarmony = 2, kDrone = 3,
@@ -299,10 +348,10 @@ enum class PresetIdV3 : uint8_t {
   kCount = 13,
 };
 
-// v3 -> v4 preset table: kHarmony folds into kDrone (with
+// v3 -> current preset table: kHarmony folds into kDrone (with
 // apply_legacy_harmony_override() applied by the caller); kArp/kFeel/
 // kDynamics and kFlip fall back to Macro, since Flip is disabled.
-app::PresetId preset_v3_to_v4(PresetIdV3 v3) {
+app::PresetId preset_from_v3(PresetIdV3 v3) {
   switch (v3) {
     case PresetIdV3::kLead:     return app::PresetId::kLead;
     case PresetIdV3::kBass:     return app::PresetId::kBass;
@@ -321,7 +370,7 @@ app::PresetId preset_v3_to_v4(PresetIdV3 v3) {
 }
 }  // namespace
 
-// v3 -> v4. Unlike migrate_v2() (which never had real per-family state to
+// v3 -> current. Unlike migrate_v2() (which never had real per-family state to
 // preserve and just recalls factory defaults), a v3 blob's joy_families are
 // real, possibly user-tuned values, so this reads them field by field rather
 // than resetting to preset_defaults() — only the four ChordParams fields v4
@@ -342,6 +391,7 @@ DecodeResult migrate_v3(const uint8_t* b, size_t size, contract::Config& out) {
 
   contract::Config c{};
   read_common_fields(b, c);
+  clamp_legacy_strum(c);
   c.roll_ms = b[81]; c.roll_dir = b[82];
 
   size_t i = kJoyFamiliesOffsetV3;
@@ -374,7 +424,7 @@ DecodeResult migrate_v3(const uint8_t* b, size_t size, contract::Config& out) {
   c.joy_families.param.retrigger_on_change = b[i++];
 
   const uint8_t v3_preset = b[kActivePresetOffsetV3];
-  c.active_preset = preset_v3_to_v4(static_cast<PresetIdV3>(v3_preset));
+  c.active_preset = preset_from_v3(static_cast<PresetIdV3>(v3_preset));
   if (static_cast<PresetIdV3>(v3_preset) == PresetIdV3::kHarmony) {
     app::apply_legacy_harmony_override(c.joy_families.notes);
   }
@@ -426,7 +476,7 @@ MigrationStatus migrate_v1_result(const Settings& s, contract::Config& out) {
   if (s.mode == PerformanceMode::kStrum) c.articulation = contract::Articulation::Strum; else if (s.mode != PerformanceMode::kChord) c.articulation = contract::Articulation::Arp;
   if (s.mode == PerformanceMode::kArp2Oct) c.arp_octaves = 2;
   c.swing = s.swing_percent; c.humanize = s.humanize_ms; c.chord_channel = s.midi_channel; c.lead_channel = s.midi_channel_joy; c.ble_enabled = s.ble_midi_enabled;
-  c.strum_feel = s.strum_ms; c.solo_velocity = s.solo_velocity; c.solo_note_length_ms = s.solo_note_length_ms;
+  c.strum_feel = static_cast<uint8_t>(std::min<uint16_t>(s.strum_ms, 60)); c.solo_velocity = s.solo_velocity; c.solo_note_length_ms = s.solo_note_length_ms;
   c.velocity_random = s.velocity_random; c.accent_pattern = s.accent_pattern;
   c.voice_leading_complexity = s.voice_leading_complexity;
   c.usb_role = s.usb_host_midi_enabled ? contract::UsbRole::Host : (s.usb_device_midi_enabled ? contract::UsbRole::Device : contract::UsbRole::Off);
@@ -447,9 +497,10 @@ contract::Config from_settings(const Settings& s) {
   // Reverse-maps the legacy strings onto the indexes Config treats as the
   // authority (Scale walks all 22 ProgressionMode presets).
   c.key = key_index_from_name(s.key); c.scale = scale_index_from_name(s.scale); sync_names(c);
-  // A Config built here has never had a preset recalled: without this the
-  // default preset would run on the family structs' bare member defaults
-  // instead of its own factory parameters.
+  // Out of the box the first push of the stick should be music, with or
+  // without a chord. Recalled, because the family structs' bare member
+  // defaults are not the preset's factory parameters.
+  c.active_preset = app::PresetId::kSolo;
   recall_preset(c.joy_families, c.active_preset);
   c.velocity = s.velocity; c.duration_ms = s.note_length_ms;
   c.articulation = s.mode == PerformanceMode::kStrum ? contract::Articulation::Strum
@@ -458,7 +509,7 @@ contract::Config from_settings(const Settings& s) {
   c.play_trigger = static_cast<uint8_t>(s.play_trigger);
   c.arp_rate = s.arp_rate; c.arp_pattern = s.arp_pattern; c.arp_octaves = s.arp_octaves;
   c.arp_gate_percent = s.arp_gate_percent; c.strum_rhythm = s.strum_rhythm;
-  c.strum_feel = s.strum_ms; c.swing = s.swing_percent; c.humanize = s.humanize_ms;
+  c.strum_feel = static_cast<uint8_t>(std::min<uint16_t>(s.strum_ms, 60)); c.swing = s.swing_percent; c.humanize = s.humanize_ms;
   c.chord_channel = s.midi_channel; c.lead_channel = s.midi_channel_joy;
   c.usb_role = s.usb_host_midi_enabled ? contract::UsbRole::Host :
                (s.usb_device_midi_enabled ? contract::UsbRole::Device : contract::UsbRole::Off);

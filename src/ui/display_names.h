@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/contracts/contracts.h"
 #include "app/joystick_state.h"
 #include "app/types.h"
 
@@ -30,5 +31,14 @@ const char* penta_sub_name(uint8_t sub);
 const char* solo_scale_lock_name(uint8_t v);
 const char* vel_curve_name(uint8_t v);
 const char* voicing_name(uint8_t v);
+
+// A parameter's label as the screens show it, `fallback` unless it needs to be
+// shorter or plainer than its descriptor's.
+const char* display_label(app::contract::ParamId id, const char* fallback);
+// A parameter's value as the screens show it: `formatted` from
+// parameters::format(), except where that is an abbreviation or too long to
+// stand beside its label.
+const char* display_value(const app::contract::Config& config,
+                          app::contract::ParamId id, const char* formatted);
 
 }  // namespace ui

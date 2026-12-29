@@ -15,7 +15,11 @@ struct KeypadEvent {
 struct KeypadMatrixConfig {
   gpio_num_t rows[4] = {GPIO_NUM_NC, GPIO_NUM_NC, GPIO_NUM_NC, GPIO_NUM_NC};
   gpio_num_t cols[4] = {GPIO_NUM_NC, GPIO_NUM_NC, GPIO_NUM_NC, GPIO_NUM_NC};
-  uint32_t debounce_ms = 25;
+  // A press has to be heard at once, so it only waits for a second scan to
+  // agree. A release waits out the contact bounce, which also keeps a bouncing
+  // press from sounding twice.
+  uint32_t press_ms = 4;
+  uint32_t release_ms = 25;
   uint32_t settle_us = 30;
 };
 
@@ -37,6 +41,7 @@ class KeypadMatrix {
   };
 
   uint16_t scan_raw();
+  uint16_t ambiguous_keys() const;
 
   KeypadMatrixConfig cfg_{};
   bool initialized_ = false;

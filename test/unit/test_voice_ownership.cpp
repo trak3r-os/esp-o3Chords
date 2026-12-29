@@ -105,13 +105,15 @@ static void pre_panic_generation_is_rejected() {
 static void triad_admission_is_atomic() {
   Context c;
   app::contract::VoiceToken token;
-  for (int i = 0; i < 31; ++i)
-    ASSERT_TRUE(c.ledger.acquire({999, 0, 0, static_cast<uint8_t>(i), 100, 1}, token));
+  // One voice short of full, on a channel the triad does not use.
+  for (int i = 0; i < engine::NoteLedger::kMaxVoices - 1; ++i)
+    ASSERT_TRUE(c.ledger.acquire({999, 0, 9, static_cast<uint8_t>(i), 100, 1}, token));
   const int before = c.capture.ons;
   c.engine.play_notes({60, 64, 67}, 100, engine::TriggerMode::kHeld);
   g_test_time_us += 50000;
   esp_timer_fire_pending();
   ASSERT_EQ(c.capture.ons - before, 0);
+  c.engine.loop();  // the timer task reports the refusal, the main loop acts on it
   ASSERT_FALSE(c.engine.held_active());
 }
 

@@ -10,12 +10,11 @@
 // this math, which is what makes it safe to assert against pixels in tests.
 namespace drivers::fb {
 
-// 5x7 font, ASCII 0x20..0x7E plus 4 diagonal-arrow glyphs above the ASCII
-// range (see kGlyphArrowNE etc. below). Each glyph is 5 columns, LSB = top
-// pixel.
+// 5x7 font, ASCII 0x20..0x7E plus the symbols above the ASCII range (see
+// kGlyphArrowNE etc. below). Each glyph is 5 columns, LSB = top pixel.
 extern const uint8_t kFont5x7[];
 constexpr int kFontFirstChar = 0x20;
-constexpr int kFontLastChar = 0x82;
+constexpr int kFontLastChar = 0x8D;
 constexpr int kGlyphWidth = 5;    // + 1px gap = 6px advance per character
 constexpr int kCharAdvance = 6;
 
@@ -28,6 +27,26 @@ constexpr char kGlyphArrowNE = 0x7F;
 constexpr char kGlyphArrowNW = static_cast<char>(0x80);
 constexpr char kGlyphArrowSE = static_cast<char>(0x81);
 constexpr char kGlyphArrowSW = static_cast<char>(0x82);
+
+// Music and interface symbols, present in both fonts at the same codes.
+constexpr char kGlyphFlat = static_cast<char>(0x83);
+constexpr char kGlyphSharp = static_cast<char>(0x84);
+constexpr char kGlyphDegree = static_cast<char>(0x85);
+constexpr char kGlyphTriangle = static_cast<char>(0x86);
+constexpr char kGlyphHalfDim = static_cast<char>(0x87);
+constexpr char kGlyphTo = static_cast<char>(0x88);
+constexpr char kGlyphRight = static_cast<char>(0x89);
+constexpr char kGlyphLeft = static_cast<char>(0x8A);
+constexpr char kGlyphUp = static_cast<char>(0x8B);
+constexpr char kGlyphDown = static_cast<char>(0x8C);
+// The tiny font has no lower case; this is its small 'm', for minor chords.
+constexpr char kGlyphMinor = static_cast<char>(0x8D);
+
+// Tiny font: capitals, digits and punctuation 0x20..0x5F, then the symbols
+// kGlyphFlat..kGlyphMinor. Five rows tall, one to five columns wide. Lower
+// case is drawn as capitals.
+extern const uint8_t kFontTiny[];
+constexpr int kTinyLastAscii = 0x5F;
 
 void clear(uint8_t* buf, size_t size);
 
@@ -45,5 +64,31 @@ void fill_rect(uint8_t* buf, uint8_t width, uint8_t height, uint8_t x,
               uint8_t y, uint8_t w, uint8_t h, bool on);
 void fill_line(uint8_t* buf, uint8_t width, uint8_t height, uint8_t page,
               uint8_t value);
+
+// --- Pixel-addressed drawing ------------------------------------------------
+// What the production screens are built from: any x/y (negative or past the
+// edge clips), proportional text, and an ink that can also invert.
+
+enum class Font : uint8_t {
+  kTiny,   // 5 px capitals: secondary labels
+  kBody,   // 5x7
+  kTitle,  // 5x7 doubled, diagonals smoothed: 14 px
+  kHero,   // 5x7 tripled, diagonals smoothed: 21 px
+};
+enum class Ink : uint8_t { kOff, kOn, kInvert };
+
+constexpr int font_height(Font font) {
+  return font == Font::kTiny ? 5 : font == Font::kBody ? 7 : font == Font::kTitle ? 14 : 21;
+}
+// Width in pixels, without the gap that would follow the last character.
+int text_width(const char* text, Font font = Font::kBody);
+// Draws only the lit pixels of the glyphs, top-left at (x, y). Returns the x
+// where a following character would start.
+int text(uint8_t* buf, uint8_t width, uint8_t height, int x, int y,
+         const char* text, Font font, Ink ink);
+void rect(uint8_t* buf, uint8_t width, uint8_t height, int x, int y, int w,
+          int h, Ink ink);
+void line(uint8_t* buf, uint8_t width, uint8_t height, int x0, int y0, int x1,
+          int y1, Ink ink);
 
 }  // namespace drivers::fb

@@ -179,8 +179,8 @@ static void test_modal_interchange_sorted_by_shared_descending() {
 // ---------------------------------------------------------------------------
 
 static void test_suggest_modulation_bb_in_c_returns_result() {
-  // Bb (PC=10) is foreign in C major.
-  // C# major (root=1) contains Bb and is distance=1 from C → top result.
+  // Bb (PC=10) is foreign in C major. F major takes it in and is one fifth
+  // away; C# major has it too, but is five.
   auto s = make_settings("C", "Major");
   uint8_t foreign[] = {10};  // Bb
   ModulationSuggestion out[3];
@@ -188,20 +188,21 @@ static void test_suggest_modulation_bb_in_c_returns_result() {
   ASSERT_TRUE(n > 0);
   ASSERT_EQ(out[0].covered, 1);
   ASSERT_EQ(out[0].distance, 1);
-  ASSERT_STREQ(out[0].target_key, "C#");  // nearest key with Bb
+  ASSERT_STREQ(out[0].target_key, "F");  // where C7 leads
+  ASSERT_STREQ(out[1].target_key, "A#");  // two fifths
 }
 
 static void test_suggest_modulation_two_foreign_notes() {
   // C# (PC=1) and Ab (PC=8) are both foreign in C major.
-  // C# major ({1,3,5,6,8,10,0}) contains both → covered=2, distance=1.
+  // A major (three sharps) is the nearest that contains both.
   auto s = make_settings("C", "Major");
   uint8_t foreign[] = {1, 8};
   ModulationSuggestion out[4];
   size_t n = engine::suggest_modulation(s, foreign, 2, out, 4);
   ASSERT_TRUE(n > 0);
   ASSERT_EQ(out[0].covered, 2);
-  ASSERT_EQ(out[0].distance, 1);
-  ASSERT_STREQ(out[0].target_key, "C#");
+  ASSERT_EQ(out[0].distance, 3);
+  ASSERT_STREQ(out[0].target_key, "A");
 }
 
 static void test_suggest_modulation_empty_foreign_returns_zero() {
@@ -220,6 +221,23 @@ static void test_suggest_modulation_sorted_covered_desc_dist_asc() {
   ASSERT_TRUE(n > 0);
   for (size_t i = 1; i < n; ++i) {
     ASSERT_TRUE(out[i].covered <= out[i - 1].covered);
+    if (out[i].covered == out[i - 1].covered) ASSERT_GE(out[i].distance, out[i - 1].distance);
+  }
+}
+
+static void test_suggest_modulation_moves_by_fifths_in_every_key() {
+  // The dominant seventh on any tonic points to the key a fourth up.
+  static constexpr const char* kKeys[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+  for (int key = 0; key < 12; ++key) {
+    auto s = make_settings(kKeys[key], "Major");
+    uint8_t foreign[] = {static_cast<uint8_t>((key + 10) % 12)};
+    ModulationSuggestion out[1];
+    ASSERT_EQ(engine::suggest_modulation(s, foreign, 1, out, 1), size_t(1));
+    ASSERT_STREQ(out[0].target_key, kKeys[(key + 5) % 12]);
+    // And a raised fourth to the one a fifth up.
+    foreign[0] = static_cast<uint8_t>((key + 6) % 12);
+    engine::suggest_modulation(s, foreign, 1, out, 1);
+    ASSERT_STREQ(out[0].target_key, kKeys[(key + 7) % 12]);
   }
 }
 
@@ -318,6 +336,14 @@ static void test_nashville_symbol_minor_7() {
   ASSERT_STREQ(buf, "2m7");
 }
 
+static void test_minor_major_7_is_told_from_minor_7() {
+  char buf[8];
+  engine::nashville_symbol(1, "min-maj7", buf, sizeof(buf));
+  ASSERT_STREQ(buf, "1mM7");
+  engine::roman_symbol(1, "min-maj7", buf, sizeof(buf));
+  ASSERT_STREQ(buf, "i");  // a minor degree: lower case
+}
+
 static void test_midi_note_label_c4() {
   char buf[8];
   engine::midi_note_label(60, buf, sizeof(buf));
@@ -370,6 +396,7 @@ int main() {
   RUN_TEST(test_suggest_modulation_two_foreign_notes);
   RUN_TEST(test_suggest_modulation_empty_foreign_returns_zero);
   RUN_TEST(test_suggest_modulation_sorted_covered_desc_dist_asc);
+  RUN_TEST(test_suggest_modulation_moves_by_fifths_in_every_key);
 
   TEST_SUITE("pivot_chord_mask");
   RUN_TEST(test_pivot_chord_mask_c_to_g_major);
@@ -385,6 +412,7 @@ int main() {
   RUN_TEST(test_nashville_symbol_plain_major);
   RUN_TEST(test_nashville_symbol_dom7);
   RUN_TEST(test_nashville_symbol_minor_7);
+  RUN_TEST(test_minor_major_7_is_told_from_minor_7);
   RUN_TEST(test_midi_note_label_c4);
   RUN_TEST(test_midi_note_label_a4);
   RUN_TEST(test_scale_formula_token_values);

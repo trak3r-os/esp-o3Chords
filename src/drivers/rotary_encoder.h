@@ -35,7 +35,7 @@ class RotaryEncoder {
 
  private:
   static void isr_trampoline(void* arg);
-  void handle_edge_isr();
+  void track(uint8_t ab_state);
   uint8_t read_ab_state() const;
   bool read_button_pressed() const;
 
@@ -44,8 +44,8 @@ class RotaryEncoder {
   uint8_t last_ab_state_ = 0;
   int32_t edge_accum_ = 0;
   int32_t detent_accum_ = 0;
-  uint32_t last_edge_ms_ = 0;
-  static constexpr uint32_t kDetentRealignMs = 200;
+  uint8_t detent_state_ = 0b11;  // A and B where the knob rests
+  bool detent_known_ = false;
 
   bool button_raw_ = false;
   bool button_stable_ = false;

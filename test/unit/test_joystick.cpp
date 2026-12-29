@@ -316,11 +316,13 @@ static void test_process_joystick_stores_normalised_axes() {
 // way out.
 static void test_velocity_by_distance_follows_normalised_deflection() {
   auto velocity_at = [](int16_t y_adc) -> int {
-    Rig r;  // fresh: Lead = walk, Vel mode = Distance
+    Rig r;
+    r.select(app::PresetId::kLead);  // walk, Vel mode = Distance
     r.joy(0, y_adc, 2);  // push up: one step of the walk
     return r.cap.ons.size() == 1 ? r.cap.ons[0].vel : -1;
   };
   Rig fresh;
+  fresh.select(app::PresetId::kLead);
   ASSERT_TRUE(fresh.state.config().joy_families.notes.velocity_mode == app::NoteVelocityMode::kByDistance);
   ASSERT_EQ(velocity_at(-1850), 127);
   ASSERT_EQ(velocity_at(-2000), 127);
@@ -332,6 +334,7 @@ static void test_velocity_by_distance_follows_normalised_deflection() {
 
   // Vel mode = Fixed ignores the distance and uses the Vel setting.
   Rig fixed;
+  fixed.select(app::PresetId::kLead);
   ASSERT_TRUE(fixed.edit([](app::contract::Config& k) {
     k.joy_families.notes.velocity_mode = app::NoteVelocityMode::kFixed; k.solo_velocity = 91; }));
   fixed.joy(0, -400, 2);

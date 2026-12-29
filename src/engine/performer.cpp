@@ -38,6 +38,28 @@ void Performer::set_strum_speed(float speed) {
   strum_speed_ = std::max(0.5f, std::min(2.0f, speed));
 }
 
+bool Performer::accents(int beat, size_t index) const {
+  switch (accent_pattern_) {
+    case 1: return beat == 0;
+    case 2: return beat == 1 || beat == 3;
+    case 3: return index % 4 == 0;
+    default: return false;
+  }
+}
+
+uint8_t Performer::play_velocity(int velocity, bool accented) const {
+  if (accented) velocity += kAccent;
+  if (velocity_random_ > 0)
+    velocity += static_cast<int>(esp_random() % (velocity_random_ * 2u + 1)) - velocity_random_;
+  return static_cast<uint8_t>(std::clamp(velocity, 1, 127));
+}
+
+int32_t Performer::jitter_ms(uint32_t at_most_ms) const {
+  const uint32_t range = std::min<uint32_t>(humanize_ms_, at_most_ms);
+  if (range == 0) return 0;
+  return static_cast<int32_t>(esp_random() % (range + 1)) - static_cast<int32_t>(range / 2);
+}
+
 std::vector<NoteEvent> Performer::render_step(const std::vector<uint8_t>& notes, uint8_t velocity, uint8_t channel) const {
   std::vector<NoteEvent> events;
 
@@ -87,40 +109,11 @@ std::vector<NoteEvent> Performer::render_step(const std::vector<uint8_t>& notes,
       offset += static_cast<int32_t>(swing_unit * swing_percent_ / 100);
     }
 
-    // Apply humanization (timing jitter)
-    if (humanize_ms_ > 0) {
-      int32_t jitter = static_cast<int32_t>(esp_random() % (humanize_ms_ + 1));
-      jitter -= humanize_ms_ / 2;
-      offset += jitter;
-    }
-
-    offset = std::max<int32_t>(0, offset);
-
-    // Compute velocity with randomization and accents
-    int32_t vel = static_cast<int32_t>(velocity);
-
-    if (velocity_random_ > 0) {
-      int32_t dev = static_cast<int32_t>(esp_random() % (velocity_random_ * 2 + 1));
-      dev -= velocity_random_;
-      vel += dev;
-    }
-
-    // Accent patterns: boost accented notes by +15
-    if (accent_pattern_ > 0) {
-      bool accented = false;
-      switch (accent_pattern_) {
-        case 1: accented = (i == 0); break;                    // Downbeat
-        case 2: accented = (i == 1 || i == 3); break;         // Backbeat
-        case 3: accented = (i % 4 == 0); break;               // Every 4th
-      }
-      if (accented) vel += 15;
-    }
-
-    vel = std::clamp(vel, static_cast<int32_t>(1), static_cast<int32_t>(127));
+    offset = std::max<int32_t>(0, offset + jitter_ms());
 
     NoteEvent ev;
     ev.note = ordered_notes[i];
-    ev.velocity = static_cast<uint8_t>(vel);
+    ev.velocity = play_velocity(velocity);
     ev.channel = channel;
     ev.offset_ms = static_cast<uint32_t>(offset);
     events.push_back(ev);

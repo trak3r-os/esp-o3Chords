@@ -1,5 +1,7 @@
 #include "engine/note_ledger.h"
 
+#include <algorithm>
+
 namespace engine {
 
 int NoteLedger::find_token(app::contract::VoiceToken token) const {
@@ -40,7 +42,8 @@ void NoteLedger::invalidate_source(app::contract::SourceId source) {
   }
 }
 
-bool NoteLedger::acquire(const app::contract::NoteIntent& intent, app::contract::VoiceToken& token) {
+bool NoteLedger::acquire(const app::contract::NoteIntent& intent, app::contract::VoiceToken& token,
+                         bool restrike) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   int token_slot = -1;
   for (uint8_t i = 0; i < kMaxTokens; ++i) if (!tokens_[i].used) { token_slot = i; break; }
@@ -66,7 +69,14 @@ bool NoteLedger::acquire(const app::contract::NoteIntent& intent, app::contract:
   ++active_tokens_;
   for (uint8_t route = 0; route < 8; ++route) if (intent.route_mask & (1u << route)) {
     int v = find_voice(route, intent.channel, intent.note);
-    if (v >= 0) { ++voices_[v].owners; continue; }
+    if (v >= 0) {
+      ++voices_[v].owners;
+      if (restrike && sink_) {
+        emit_off(voices_[v]);
+        sink_->note_on(route, intent.channel, intent.note, intent.velocity);
+      }
+      continue;
+    }
     for (uint8_t i = 0; i < kMaxVoices; ++i) if (!voices_[i].used) {
       voices_[i] = {true, route, intent.channel, intent.note, 1}; ++active_voices_;
       if (sink_) sink_->note_on(route, intent.channel, intent.note, intent.velocity);
@@ -77,7 +87,7 @@ bool NoteLedger::acquire(const app::contract::NoteIntent& intent, app::contract:
 }
 
 bool NoteLedger::acquire_batch(const app::contract::NoteIntent* intents, size_t count,
-                               app::contract::VoiceToken* tokens) {
+                               app::contract::VoiceToken* tokens, bool restrike) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   if (count == 0) return true;
   if (!intents || !tokens || count > static_cast<size_t>(kMaxTokens - active_tokens_)) return false;
@@ -104,7 +114,7 @@ bool NoteLedger::acquire_batch(const app::contract::NoteIntent* intents, size_t 
 
   size_t acquired = 0;
   for (; acquired < count; ++acquired) {
-    if (!acquire(intents[acquired], tokens[acquired])) {
+    if (!acquire(intents[acquired], tokens[acquired], restrike)) {
       while (acquired > 0) release(tokens[--acquired]);
       return false;
     }
@@ -116,7 +126,8 @@ util::FixedVec<uint8_t, NoteLedger::kMaxVoices> NoteLedger::active_notes() const
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   util::FixedVec<uint8_t, kMaxVoices> result;
   for (const auto& voice : voices_) {
-    if (voice.used) result.push_back(voice.note);
+    if (voice.used && std::find(result.begin(), result.end(), voice.note) == result.end())
+      result.push_back(voice.note);
   }
   return result;
 }

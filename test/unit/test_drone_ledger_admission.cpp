@@ -58,11 +58,12 @@ static void test_drone_engine_shared_ledger_is_transactional() {
   esp_timer_fire_pending();
   ASSERT_EQ(ledger.active_tokens(), 1);
 
-  // 30 active owners leave fewer slots than the three-note Drone requires.
-  app::contract::VoiceToken fillers[29]{};
-  for (uint8_t i = 0; i < 29; ++i)
-    ASSERT_TRUE(ledger.acquire({0x9000, 0, 0, static_cast<uint8_t>(i), 90, 1}, fillers[i]));
-  ASSERT_EQ(ledger.active_tokens(), 30);
+  // Two free voices are fewer than the three-note Drone requires.
+  constexpr int kFull = engine::NoteLedger::kMaxVoices;
+  app::contract::VoiceToken fillers[kFull - 3]{};
+  for (uint8_t i = 0; i < kFull - 3; ++i)
+    ASSERT_TRUE(ledger.acquire({0x9000, 0, 9, i, 90, 1}, fillers[i]));
+  ASSERT_EQ(ledger.active_tokens(), kFull - 2);
   const int ons_before = capture.ons;
 
   auto config = state.config();
@@ -77,20 +78,20 @@ static void test_drone_engine_shared_ledger_is_transactional() {
   app::dispatch_keypad_joy_direction(ctx, 0);
 
   ASSERT_EQ(capture.ons, ons_before);
-  ASSERT_EQ(ledger.active_tokens(), 30);
+  ASSERT_EQ(ledger.active_tokens(), kFull - 2);
   ASSERT_EQ(joystick.drone_active_mask, 0);
   ASSERT_EQ(joystick.drone_chords[0].size(), size_t(0));
   ASSERT_EQ(ledger.generation_for(0x0200), 2u);
 
   // Free one slot: the next valid gesture admits all three notes and keeps
   // the Engine's already active voice intact.
-  ASSERT_TRUE(ledger.release(fillers[28]));
+  ASSERT_TRUE(ledger.release(fillers[kFull - 4]));
   joystick.keypad_dir = -1;
   joystick.last_dir = -1;
   app::dispatch_keypad_joy_direction(ctx, 0);
   ASSERT_EQ(joystick.drone_chords[0].size(), size_t(3));
   ASSERT_NE(joystick.drone_active_mask & 1u, 0u);
-  ASSERT_EQ(ledger.active_tokens(), 32);
+  ASSERT_EQ(ledger.active_tokens(), kFull);
   ASSERT_EQ(capture.ons, ons_before + 3);
 }
 

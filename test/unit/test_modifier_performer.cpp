@@ -5,6 +5,7 @@
 //   Bug 6  — solo velocity min=0 (should be 1, fixed in joystick handler)
 //   Bug 9  — vibrato clamp -8191 instead of -8192
 #include "../framework.h"
+#include <string>
 #include "engine/modifier.h"
 #include "engine/performer.h"
 #include "engine/progression.h"
@@ -289,49 +290,30 @@ static void test_performer_swing_delays_odd_notes() {
   ASSERT_EQ(events[3].offset_ms, 350u);  // i=3: 300 + 50
 }
 
-static void test_performer_accent_downbeat_boosts_first() {
-  // Accent=1 (downbeat): note[0] gets +15 velocity, others unchanged.
+static void test_performer_accent_never_singles_out_a_voice() {
+  // An accent is for an attack of a rhythm. Inside one chord it used to raise
+  // the first, or the second and fourth, or every fourth voice.
   engine::Performer perf;
   perf.set_strum_ms(0);
   perf.set_humanize_ms(0);
   perf.set_velocity_random(0);
-  perf.set_accent_pattern(1);
-
-  auto events = perf.render_step({60, 64, 67}, 80, 0);
-  ASSERT_EQ(events[0].velocity, 95);  // 80 + 15
-  ASSERT_EQ(events[1].velocity, 80);
-  ASSERT_EQ(events[2].velocity, 80);
+  for (uint8_t accent = 0; accent <= 3; ++accent) {
+    perf.set_accent_pattern(accent);
+    for (const auto& ev : perf.render_step({60, 62, 64, 65, 67}, 80, 0)) ASSERT_EQ(ev.velocity, 80);
+  }
 }
 
-static void test_performer_accent_backbeat_boosts_notes_1_and_3() {
-  // Accent=2 (backbeat): notes at index 1 and 3 get +15.
+static void test_performer_accents_beats_of_the_bar() {
   engine::Performer perf;
-  perf.set_strum_ms(0);
-  perf.set_humanize_ms(0);
-  perf.set_velocity_random(0);
-  perf.set_accent_pattern(2);
-
-  auto events = perf.render_step({60, 62, 64, 65}, 80, 0);
-  ASSERT_EQ(events[0].velocity, 80);
-  ASSERT_EQ(events[1].velocity, 95);  // backbeat: +15
-  ASSERT_EQ(events[2].velocity, 80);
-  ASSERT_EQ(events[3].velocity, 95);  // backbeat: +15
-}
-
-static void test_performer_accent_every_4th() {
-  // Accent=3 (every 4th): notes at index 0 and 4 get +15.
-  engine::Performer perf;
-  perf.set_strum_ms(0);
-  perf.set_humanize_ms(0);
-  perf.set_velocity_random(0);
-  perf.set_accent_pattern(3);
-
-  auto events = perf.render_step({60, 62, 64, 65, 67}, 80, 0);
-  ASSERT_EQ(events[0].velocity, 95);  // i=0: 0%4==0 → accented
-  ASSERT_EQ(events[1].velocity, 80);
-  ASSERT_EQ(events[2].velocity, 80);
-  ASSERT_EQ(events[3].velocity, 80);
-  ASSERT_EQ(events[4].velocity, 95);  // i=4: 4%4==0 → accented
+  // Eight eighths: the beat each stands on, -1 between two.
+  const int beats[8] = {0, -1, 1, -1, 2, -1, 3, -1};
+  const char* want[4] = {"........", "X.......", "..X...X.", "X...X..."};
+  for (uint8_t accent = 0; accent <= 3; ++accent) {
+    perf.set_accent_pattern(accent);
+    std::string got;
+    for (size_t i = 0; i < 8; ++i) got += perf.accents(beats[i], i) ? 'X' : '.';
+    ASSERT_STREQ(got.c_str(), want[accent]);
+  }
 }
 
 static void test_performer_render_step_returns_only_noteons() {
@@ -453,9 +435,8 @@ int main() {
   RUN_TEST(test_performer_roll_in_fires_edges_first);
   RUN_TEST(test_performer_roll_overrides_strum_entirely);
   RUN_TEST(test_performer_roll_offset_survives_swing);
-  RUN_TEST(test_performer_accent_downbeat_boosts_first);
-  RUN_TEST(test_performer_accent_backbeat_boosts_notes_1_and_3);
-  RUN_TEST(test_performer_accent_every_4th);
+  RUN_TEST(test_performer_accent_never_singles_out_a_voice);
+  RUN_TEST(test_performer_accents_beats_of_the_bar);
 
   TEST_SUITE("Settings — velocity & channel bounds");
   RUN_TEST(test_settings_velocity_minimum_is_1);

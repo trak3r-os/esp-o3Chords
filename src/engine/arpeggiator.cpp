@@ -1,6 +1,5 @@
 #include "engine/arpeggiator.h"
 #include <algorithm>
-#include <cstdlib>
 
 namespace engine {
 
@@ -95,7 +94,7 @@ std::vector<uint8_t> Arpeggiator::generate_arp_sequence(
       sequence = expanded_notes;
       // Simple shuffle using std::random_shuffle equivalent
       for (size_t i = sequence.size() - 1; i > 0; --i) {
-        size_t j = rand() % (i + 1);
+        const size_t j = rng_.below(static_cast<uint32_t>(i + 1));
         std::swap(sequence[i], sequence[j]);
       }
       break;

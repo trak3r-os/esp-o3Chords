@@ -207,6 +207,7 @@ static void test_soloist_subA_south_sends_note() {
 static void test_soloist_subA_walk_index_increments_on_north() {
     Ctx c; c.set_mode(JoystickPlayMode::kSoloist);
     c.js.walk_index = 2;
+    c.js.walk_started = true;
     c.joy(2);  // N = vstep=+1 → walk_index becomes 3
     ASSERT_EQ(c.js.walk_index, 3);
 }
@@ -214,6 +215,7 @@ static void test_soloist_subA_walk_index_increments_on_north() {
 static void test_soloist_subA_walk_index_decrements_on_south() {
     Ctx c; c.set_mode(JoystickPlayMode::kSoloist);
     c.js.walk_index = 4;
+    c.js.walk_started = true;
     c.joy(6);  // S = vstep=-1 → walk_index becomes 3
     ASSERT_EQ(c.js.walk_index, 3);
 }
@@ -221,6 +223,7 @@ static void test_soloist_subA_walk_index_decrements_on_south() {
 static void test_soloist_subA_walk_index_wraps_at_8() {
     Ctx c; c.set_mode(JoystickPlayMode::kSoloist);
     c.js.walk_index = 7;
+    c.js.walk_started = true;
     c.joy(2);  // N → 7+1=8 → wrap_index(8,8)=0
     ASSERT_EQ(c.js.walk_index, 0);
 }
@@ -277,12 +280,22 @@ static void test_soloist_subA_walked_velocity_is_the_next_notes_velocity() {
 }
 
 // Source=scale shares Source=degrees' octave convention (octave 4 = MIDI 60):
-// in C major at Octave 0 the walk is C4..C5, starting on middle C.
+// in C major at Octave 0 the walk is C4..C5, starting on middle C. Lead itself
+// comes an octave higher, above the chords the keypad plays.
 static void test_soloist_subA_scale_walk_starts_on_middle_c() {
     Ctx c; c.set_mode(JoystickPlayMode::kSoloist);
-    ASSERT_TRUE(c.app_state.config().joy_families.notes.source == app::NoteSource::kScale);
+    app::NotesParams lead = c.app_state.config().joy_families.notes;
+    ASSERT_TRUE(lead.source == app::NoteSource::kScale);
     c.js.walk_index = 7;
+    c.js.walk_started = true;
     c.joy(2);  // wraps to index 0
+    ASSERT_EQ(c.js.last_note, 72);
+    c.joy(-1);
+    lead.octave = 0;
+    c.set_notes(lead);
+    c.js.walk_index = 7;
+    c.js.walk_started = true;
+    c.joy(2);
     ASSERT_EQ(c.js.last_note, 60);
     const uint8_t major[] = {62, 64, 65, 67, 69, 71, 72};
     for (uint8_t expected : major) {
@@ -293,9 +306,10 @@ static void test_soloist_subA_scale_walk_starts_on_middle_c() {
     // Source=degrees, same octave setting: the same register.
     Ctx d;
     app::NotesParams p = d.app_state.config().joy_families.notes;
-    p.source = app::NoteSource::kDegrees; p.gesture = app::NoteGesture::kWalk;
+    p.source = app::NoteSource::kDegrees; p.gesture = app::NoteGesture::kWalk; p.octave = 0;
     d.set_notes(p);
     d.js.walk_index = 7;
+    d.js.walk_started = true;
     d.joy(2);
     ASSERT_EQ(d.js.last_note, 60);
 }

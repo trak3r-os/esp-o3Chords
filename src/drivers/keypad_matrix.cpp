@@ -87,6 +87,22 @@ uint16_t KeypadMatrix::scan_raw() {
   return mask;
 }
 
+// The matrix has no diodes: three keys held on the corners of a rectangle
+// close the fourth corner too, and nothing in the scan tells which is the
+// ghost. Two columns that share two or more rows are such a rectangle.
+uint16_t KeypadMatrix::ambiguous_keys() const {
+  uint16_t mask = 0;
+  for (int a = 0; a < 4; ++a) {
+    for (int b = a + 1; b < 4; ++b) {
+      const uint8_t shared = last_col_rows_[a] & last_col_rows_[b];
+      if ((shared & (shared - 1)) == 0) continue;
+      for (int row = 0; row < 4; ++row)
+        if (shared & (1u << row)) mask |= static_cast<uint16_t>((1u << (row * 4 + a)) | (1u << (row * 4 + b)));
+    }
+  }
+  return mask;
+}
+
 void KeypadMatrix::poll(std::vector<KeypadEvent>& out_events) {
   if (!initialized_) return;
 
@@ -94,10 +110,13 @@ void KeypadMatrix::poll(std::vector<KeypadEvent>& out_events) {
   const uint32_t t = now_ms();
   const uint16_t raw_mask = scan_raw();
   last_raw_mask_ = raw_mask;
+  const uint16_t ambiguous = ambiguous_keys();
 
   for (uint8_t i = 0; i < 16; ++i) {
-    const bool raw = (raw_mask >> i) & 0x1;
     auto& k = keys_[i];
+    // Keys that may be ghosts stay as they were. A real one among them is
+    // reported as soon as another key of the rectangle is let go.
+    const bool raw = (ambiguous >> i) & 0x1 ? k.stable : (raw_mask >> i) & 0x1;
 
     if (raw != k.raw) {
       k.raw = raw;
@@ -105,7 +124,7 @@ void KeypadMatrix::poll(std::vector<KeypadEvent>& out_events) {
     }
 
     if (k.stable != k.raw) {
-      if ((t - k.last_raw_change_ms) >= cfg_.debounce_ms) {
+      if ((t - k.last_raw_change_ms) >= (k.raw ? cfg_.press_ms : cfg_.release_ms)) {
         k.stable = k.raw;
         out_events.push_back(KeypadEvent{i, k.stable});
       }

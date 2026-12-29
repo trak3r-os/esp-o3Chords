@@ -28,47 +28,57 @@ namespace stub {
   uint8_t oled_active_width = 0;
   uint8_t oled_active_height = 0;
 
+  namespace {
+  // `needle` as pixels, one word per column, LSB at the top.
+  struct Pattern { std::vector<uint32_t> columns; int height = 0; };
+
+  bool on_screen(const Pattern& p) {
+    const int w = static_cast<int>(p.columns.size()), h = p.height;
+    if (!w || w > oled_active_width) return false;
+    // The screen as columns too, so a row offset is a shift.
+    std::vector<uint64_t> screen(oled_active_width, 0);
+    for (int x = 0; x < oled_active_width; ++x)
+      for (int page = 0; page < oled_active_height / 8; ++page)
+        screen[x] |= static_cast<uint64_t>(oled_active_buf[page * oled_active_width + x]) << (page * 8);
+    const uint32_t mask = (1u << h) - 1;
+    for (const uint32_t inverted : {0u, mask})
+      for (int y = 0; y + h <= oled_active_height; ++y)
+        for (int x = 0; x + w <= oled_active_width; ++x) {
+          int i = 0;
+          while (i < w && (static_cast<uint32_t>(screen[x + i] >> y) & mask) == (p.columns[i] ^ inverted)) ++i;
+          if (i == w) return true;
+        }
+    return false;
+  }
+
+  Pattern pattern_from(const std::vector<uint8_t>& buf, int width, int height) {
+    Pattern p{std::vector<uint32_t>(width, 0), height};
+    for (int x = 0; x < width; ++x)
+      for (int y = 0; y < height; ++y)
+        p.columns[x] |= static_cast<uint32_t>((buf[(y >> 3) * width + x] >> (y & 7)) & 1) << y;
+    return p;
+  }
+  }  // namespace
+
   bool screen_contains(const char* needle) {
     if (!oled_active_buf || !needle || !*needle) return false;
-    const uint8_t width = oled_active_width;
-    const size_t pages = oled_active_height / 8;
-    const size_t chars = std::strlen(needle);
-
-    // 1x text: 6 bytes/char (5 glyph columns + 1px gap), one page tall.
-    {
-      const size_t pat_len = chars * 6;
-      std::vector<uint8_t> pat(pat_len, 0);
-      drivers::fb::draw_text(pat.data(), static_cast<uint8_t>(pat_len), 8, 0, 0, needle, false);
-      for (size_t page = 0; page < pages; ++page) {
-        const uint8_t* row = oled_active_buf + page * width;
-        for (size_t col = 0; col + pat_len <= width; ++col) {
-          bool normal = true, inverted = true;
-          for (size_t i = 0; i < pat_len && (normal || inverted); ++i) {
-            if (row[col + i] != pat[i]) normal = false;
-            if (row[col + i] != static_cast<uint8_t>(pat[i] ^ 0xFF)) inverted = false;
-          }
-          if (normal || inverted) return true;
-        }
-      }
+    namespace fb = drivers::fb;
+    for (const auto font : {fb::Font::kTiny, fb::Font::kBody, fb::Font::kTitle, fb::Font::kHero}) {
+      const int w = fb::text_width(needle, font);
+      if (w > oled_active_width) continue;
+      std::vector<uint8_t> buf(static_cast<size_t>(w) * 3, 0);
+      fb::text(buf.data(), static_cast<uint8_t>(w), 24, 0, 0, needle, font, fb::Ink::kOn);
+      if (on_screen(pattern_from(buf, w, fb::font_height(font)))) return true;
     }
-
-    // 2x text: 12 bytes/char, spans two adjacent pages. Never drawn inverted
-    // in this codebase, so only the normal polarity is checked.
-    if (pages >= 2) {
-      const uint8_t pat_width = static_cast<uint8_t>(chars * 12);
-      std::vector<uint8_t> pat(static_cast<size_t>(pat_width) * 2, 0);
-      drivers::fb::draw_text_2x(pat.data(), pat_width, 16, 0, 0, needle, false);
-      for (size_t page = 0; page + 1 < pages; ++page) {
-        const uint8_t* row0 = oled_active_buf + page * width;
-        const uint8_t* row1 = oled_active_buf + (page + 1) * width;
-        for (size_t col = 0; col + pat_width <= width; ++col) {
-          bool match = true;
-          for (size_t i = 0; i < pat_width && match; ++i) {
-            if (row0[col + i] != pat[i] || row1[col + i] != pat[pat_width + i]) match = false;
-          }
-          if (match) return true;
-        }
-      }
+    // The page-addressed text calls: fixed 6 px cells, plain or doubled.
+    const size_t chars = std::strlen(needle);
+    for (const int scale : {1, 2}) {
+      const size_t w = chars * 6 * static_cast<size_t>(scale);
+      if (w > oled_active_width) continue;
+      std::vector<uint8_t> buf(w * 2, 0);
+      if (scale == 1) fb::draw_text(buf.data(), static_cast<uint8_t>(w), 8, 0, 0, needle, false);
+      else fb::draw_text_2x(buf.data(), static_cast<uint8_t>(w), 16, 0, 0, needle, false);
+      if (on_screen(pattern_from(buf, static_cast<int>(w), 8 * scale))) return true;
     }
     return false;
   }
@@ -153,9 +163,26 @@ void OledSsd13xx::fill_line(uint8_t page, uint8_t value) {
   trace("p%u fill 0x%02X", page, value);
   drivers::fb::fill_line(buf_, cfg_.width, cfg_.height, page, value);
 }
-bool OledSsd13xx::write_cmd(uint8_t) { return true; }
-bool OledSsd13xx::write_cmd2(uint8_t, uint8_t) { return true; }
+bool OledSsd13xx::service(size_t) { return true; }
+bool OledSsd13xx::finish() { return true; }
+bool OledSsd13xx::write_cmds(const uint8_t*, size_t) { return true; }
+int OledSsd13xx::text(int x, int y, const char* text, fb::Font font, fb::Ink ink) {
+  static constexpr const char* kFonts[] = {"tiny", "body", "title", "hero"};
+  static constexpr const char* kInks[] = {"off", "on", "xor"};
+  trace("x%-3d y%-2d %s/%s \"%s\"", x, y, kFonts[static_cast<int>(font)], kInks[static_cast<int>(ink)], text);
+  return fb::text(buf_, cfg_.width, cfg_.height, x, y, text, font, ink);
+}
+void OledSsd13xx::rect(int x, int y, int w, int h, fb::Ink ink) {
+  static constexpr const char* kInks[] = {"off", "on", "xor"};
+  trace("rect x%d y%d %dx%d %s", x, y, w, h, kInks[static_cast<int>(ink)]);
+  fb::rect(buf_, cfg_.width, cfg_.height, x, y, w, h, ink);
+}
+void OledSsd13xx::line(int x0, int y0, int x1, int y1, fb::Ink ink) {
+  trace("line %d,%d..%d,%d", x0, y0, x1, y1);
+  fb::line(buf_, cfg_.width, cfg_.height, x0, y0, x1, y1, ink);
+}
 bool OledSsd13xx::write_data(const uint8_t*, size_t) { return true; }
+bool OledSsd13xx::transfer(const uint8_t*, size_t) { return true; }
 
 // --- I2cBus ---
 bool I2cBus::begin(const I2cBusConfig&) { return true; }
