@@ -9,6 +9,8 @@
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](https://en.cppreference.com/w/cpp/17)
 [![MIDI: USB + BLE](https://img.shields.io/badge/MIDI-USB%20%2B%20BLE-8A2BE2.svg)](docs/manual.md#connecting)
 
+**[See it, hear it and try it at o3chords.com](https://o3chords.com/)** · [Manual](docs/manual.md) · [Build one](#hardware)
+
 **A pocket chord instrument for the ESP32-S3.** Press a numbered key to play a
 diatonic chord, shape it with a joystick, and edit settings on a 128×64 OLED
 with a rotary encoder. It has no synth of its own: everything goes out as
@@ -203,6 +205,17 @@ something misbehaves, start with the manual's
 [troubleshooting](docs/manual.md#troubleshooting) table and the serial log.
 
 ---
+
+<!-- o3chords: the nine notes -->
+## One note of a chord
+
+Every project at [o3chords.com](https://o3chords.com/) is a note, and three notes make a chord. o3Chords is the C of C major.
+
+| Chord | | | |
+|---|---|---|---|
+| **C major** | **C** · **o3Chords**<br>a chord instrument you build | **E** · [rpi-audio](https://o3chords.com/rpi-audio/)<br>a USB audio box on a Raspberry Pi 5 | **G** · [zero-synth](https://o3chords.com/zero-synth/)<br>a synth on a Raspberry Pi Zero |
+| **F major** | **F** · [track3r-os](https://o3chords.com/track3r-os/)<br>firmware for the Polyend Tracker | **A** · [o3-303](https://o3chords.com/o3-303/)<br>the Tracker as an acid bass machine | **C** · [o3-voc03er](https://o3chords.com/o3-voc03er/)<br>the Tracker as a vocoder |
+| **G major** | **B** · [o3-sdk](https://o3chords.com/o3-sdk/)<br>the kit to write your own | **D** · [ScratchTJ](https://o3chords.com/scratchtj/)<br>a scratch deck you can print | **G** · [KuboShow](https://o3chords.com/kuboshow/)<br>live visuals and projection mapping |
 
 ## License
 
